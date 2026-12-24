@@ -30,7 +30,7 @@ Requests per second against [ntex](https://github.com/ntex-rs/ntex) and [cinatra
 | `json` | parse, rearrange and write JSON | 50.6k | 37.1k | **63.6k** |
 | `json-comp` | JSON, gzipped per request | 158k ¹ | **167k** | 160k |
 | `json-tls` | JSON over TLS | **430k** | 369k | 410k |
-| `async` | 4,096 connections, delayed answers | – ² | 301k | 315k |
+| `async` | 4,096 connections, delayed answers | **337k** | 311k | 332k |
 | `echo-ws` | WebSocket echo | **1.33M** | 1.31M | 1.06M |
 | `echo-ws-pipeline` | WebSocket echo, 16 at a time | **19.9M** | 19.0M | 10.6M |
 | `echo-ws-limited` | 10 messages per connection | **952k** | 898k | 701k |
@@ -41,14 +41,14 @@ Requests per second against [ntex](https://github.com/ntex-rs/ntex) and [cinatra
 
 ¹ The arena scores this one on size too. Bloodline's answers average 1,489 bytes, against 1,927 for ntex and 1,593 for cinatra, which puts it ahead by the arena's formula.
 
-² To be measured again. The earlier figure came from a build that could answer up to a millisecond too soon.
-
 **Where bloodline is behind:** `json`, by a fifth to cinatra. In plain speed it is also 5% behind ntex on `json-comp`.
+
+**Where it is too close to call:** `echo-ws` against ntex and `async` against cinatra. Both leads are under 2%, which is less than single rounds vary.
 
 <details>
 <summary>How these were measured, and what they do not show</summary>
 
-- Medians of five 4-second rounds, the servers taking turns, measured on 23 December 2026. Bloodline's rounds stayed within about 3% of its medians.
+- Medians of five 4-second rounds, the servers taking turns, measured on 23 December 2026, and `async` a day later, after its timers were rewritten. The other profiles were not all measured again. Old and new builds were compared on `baseline`, `limited-conn` and `echo-ws`, and any difference was too small to tell from noise. Bloodline's rounds stayed within about 3% of its medians.
 - An Apple M1 Max, in Docker (OrbStack). Each server had 4 CPUs and the load generator 5 others.
 - **They do not predict an HttpArena result.** The arena uses a 64-core x86 server, more connections and longer runs. This is a laptop with other programs open, on ARM.
 - **cinatra is not at its best here.** Its arena build turns on x86 instructions and a faster TLS library, picotls, and both had to be left out on ARM. Expect it to do better in the arena, on `json-tls` above all.
