@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/header.svg" alt="Bloodline: IV bags dripping into server racks, with a heartbeat running under the name" width="100%">
+<img src="docs/header.png" alt="Bloodline, the http server for Blood: GET / goes into a server on port 8080 and 200 OK comes out. Fast, memory safe, typed effects, minimal." width="100%">
 
 **Composable network services in [Blood](https://blood-lang.org).**
 
