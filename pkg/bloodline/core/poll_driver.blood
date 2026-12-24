@@ -255,7 +255,9 @@ priv fn rest<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slo
 /// Sends the ciphertext so far, or puts it behind what already waits. False if the peer is gone.
 priv fn flush_sealed<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) -> bool needs { std.sys.Net } {
     let at: u64 = 0
-    while !l.ringed && l.peers[slot].outbox.len() == 0 && at < l.sealed.len() {
+    // A ring takes the small ones, unless one is on its way already.
+    let direct = !l.ringed || (l.sealed.len() > SMALL && l.peers[slot].watch != .Write)
+    while direct && l.peers[slot].outbox.len() == 0 && at < l.sealed.len() {
         match write_fd(l.peers[slot].fd, l.sealed, at) {
             .Some(n) => at += n
             .Blocked => break

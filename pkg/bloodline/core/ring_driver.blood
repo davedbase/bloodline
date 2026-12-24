@@ -23,7 +23,9 @@ priv const ASIDE_MAX: u64 = 96
 priv const ASIDE_STEP: u64 = 16
 /// Most receives renewed in a turn after they found no buffer.
 priv const RENEW_MAX: u64 = 96
-/// Answers up to this size are copied to a buffer of their own size, larger ones handed over whole.
+/// Answers up to this size go to the kernel in batches, each in a buffer of its own. Larger ones are
+/// sent at once, while they are in the cache: waiting for the batch costs them more than a system call.
+/// The ring takes what the socket does not.
 priv const SMALL: u64 = 4096
 /// Sends gathered from timers before they are submitted. Thousands can be due at once, and holding all
 /// their answers until the last is written would keep the first peers waiting.
@@ -179,14 +181,27 @@ priv fn ring_settle<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, 
         return ring_send(mut l, slot, move next, 0)
     }
     let n = l.out.tx.len()
-    if n > SMALL {
+    let sent: u64 = 0
+    while n > SMALL && sent < n {
+        match write_fd(l.peers[slot].fd, l.out.tx, sent) {
+            .Some(k) => sent += k
+            .Blocked => break
+            .Ended | .Gone => {
+                l.out.tx.clear()
+                hang_up(mut l, slot)
+                return false
+            }
+        }
+    }
+    if n > SMALL && sent == n { l.out.tx.clear() }
+    if sent < n && n > SMALL {
         let fresh = match (try l.large.pop()) {
             .Ok(b) => b
             .Err(_) => std.bytes.Bytes.with_capacity(65536)
         }
-        return ring_send(mut l, slot, std.mem.replace(mut l.out.tx, move fresh), 0)
+        return ring_send(mut l, slot, std.mem.replace(mut l.out.tx, move fresh), sent)
     }
-    if n > 0 {
+    if n > 0 && n <= SMALL {
         let b = small_buffer(mut l)
         b.push_bytes(l.out.tx)
         l.out.tx.clear()
