@@ -13,7 +13,7 @@
 
 Bloodline serves HTTP/1.1, HTTP/2 and WebSocket, with or without TLS. Protocols are state machines that take bytes and give bytes. They never see a socket, a clock or a file, so they can be nested, tested without a network, and run by any driver.
 
-**Fastest in 10 of 13 [HttpArena](https://www.http-arena.com/) profiles against ntex and cinatra, within 3% in two more, and behind only on plain JSON, [measured on a laptop](#benchmarks).**
+**Fastest in 12 of 13 [HttpArena](https://www.http-arena.com/) profiles against ntex and cinatra, and within 2% on the other, [measured on a laptop](#benchmarks).**
 
 - **One application, every protocol.** The same routes answer over HTTP/1.1 and HTTP/2.
 - **Nothing shared.** Each core has its own listener, event loop and state, so handlers take no locks.
@@ -27,21 +27,21 @@ Requests per second against [ntex](https://github.com/ntex-rs/ntex) and [cinatra
 
 | Profile | | bloodline | ntex | cinatra |
 |---|---|--:|--:|--:|
-| `baseline` | small GET and POST, HTTP/1.1 | **1.22M** | 1.09M | 1.04M |
-| `limited-conn` | the same, 10 requests per connection | **914k** | 808k | 785k |
-| `json` | parse, rearrange and write JSON | 48.7k | 35.9k | **63.1k** |
-| `json-comp` | JSON, gzipped per request | 159k ¹ | **163k** | 158k |
-| `json-tls` | JSON over TLS | **426k** | 355k | 383k |
-| `async` | 4,096 connections, delayed answers | **327k** | 303k | 321k |
-| `echo-ws` | WebSocket echo | 1.22M | **1.23M** | 1.05M |
-| `echo-ws-pipeline` | WebSocket echo, 16 at a time | **19.0M** | 17.8M | 10.5M |
-| `echo-ws-limited` | 10 messages per connection | **914k** | 866k | 682k |
-| `baseline-h2` | small GET, HTTP/2 over TLS | **4.32M** | 3.98M | – |
-| `baseline-h2c` | small GET, HTTP/2 without TLS | **4.93M** | 4.23M | – |
-| `static-h2` | files, HTTP/2 over TLS | **589k** | 331k | – |
-| `json-h2c` | JSON, HTTP/2 without TLS | **794k** | 585k | – |
+| `baseline` | small GET and POST, HTTP/1.1 | **1.26M** | 1.10M | 1.06M |
+| `limited-conn` | the same, 10 requests per connection | **1.01M** | 872k | 844k |
+| `json` | parse, rearrange and write JSON | **67.4k** | 37.5k | 65.2k |
+| `json-comp` | JSON, gzipped per request | **191k** ¹ | 168k | 160k |
+| `json-tls` | JSON over TLS | **518k** | 369k | 413k |
+| `async` | 4,096 connections, delayed answers | 310k | 300k | **315k** |
+| `echo-ws` | WebSocket echo | **1.38M** | 1.24M | 1.05M |
+| `echo-ws-pipeline` | WebSocket echo, 16 at a time | **19.7M** | 18.5M | 10.5M |
+| `echo-ws-limited` | 10 messages per connection | **934k** | 876k | 694k |
+| `baseline-h2` | small GET, HTTP/2 over TLS | **4.62M** | 4.20M | – |
+| `baseline-h2c` | small GET, HTTP/2 without TLS | **4.98M** | 4.64M | – |
+| `static-h2` | files, HTTP/2 over TLS | **612k** | 348k | – |
+| `json-h2c` | JSON, HTTP/2 without TLS | **1.05M** | 609k | – |
 
-¹ The arena scores this one on size too. Bloodline's answers average 1,489 bytes, against 1,927 for ntex and 1,593 for cinatra, which puts it ahead by the arena's formula.
+¹ The arena scores this one on size too. Bloodline's answers average 1,489 bytes, against 1,927 for ntex and 1,593 for cinatra, which widens its lead by the arena's formula.
 
 **Protocol compliance**, by the test suites HttpArena uses and scores beside the benchmarks:
 
@@ -55,18 +55,19 @@ Requests per second against [ntex](https://github.com/ntex-rs/ntex) and [cinatra
 
 ³ Four are "non-strict" and three informational, which Autobahn does not count as failures.
 
-**Where bloodline is behind:** `json`, where cinatra is about 30% faster.
+**Where bloodline is behind:** `async`, where cinatra is 1.6% faster, and was in every round. Most of each request there is a wait of 10 ms that the profile asks for.
 
-**Where it is too close to call:** `echo-ws` and `json-comp` against ntex, and `async` against cinatra. The gaps are under 3%, which is less than single rounds vary.
+**Where the lead is thin:** `json`, 3% ahead of cinatra. It held in every round, but would not take much to turn.
 
 <details>
 <summary>How these were measured, and what they do not show</summary>
 
-- Medians of five 4-second rounds, the servers taking turns, all in one run on 24 December 2026. Most of bloodline's rounds stayed within 8% of its medians, and the furthest was 12% away.
+- Medians of five 4-second rounds, the servers taking turns, all in one run on 24 December 2026. Bloodline's rounds stayed within 4% of its medians, but for one that was 7% away.
 - An Apple M1 Max, in Docker (OrbStack). Each server had 4 CPUs and the load generator 5 others.
 - **They do not predict an HttpArena result.** The arena uses a 64-core x86 server, more connections and longer runs. This is a laptop with other programs open, on ARM.
 - **cinatra is not at its best here.** Its arena build turns on x86 instructions and a faster TLS library, picotls, and both had to be left out on ARM. Expect it to do better in the arena, on `json-tls` above all.
-- Bloodline's speed on x86 has not been measured, and its encryption takes a different path there. An x86 build passes the same compliance suites under emulation.
+- Bloodline's speed on x86 has not been measured, and its encryption takes a different path there. An x86 build passes the same compliance suites under emulation, which has no `io_uring`: that has only been tested on ARM.
+- All three servers were allowed `io_uring`, as the arena allows it.
 - On the small HTTP/2 profiles the server had CPU to spare, so the load generator may have been the limit.
 - Run them yourself with `bench/compare.sh`: see [Checks](#checks).
 
@@ -120,12 +121,12 @@ A program without TLS needs only the first, as `examples/kv` does.
 
 ```text
  socket ── driver ──────────────── protocol ─────────── application
-           epoll or kqueue         Http1, Http2,        With<Gzip, Router<Site>>
-           timers, files           WebSocket, ByPort,   or anything else
-           TLS through Crypt       or your own          that is an App
+           io_uring, epoll         Http1, Http2,        With<Gzip, Router<Site>>
+           or kqueue, timers       WebSocket, ByPort,   or anything else
+           files, TLS              or your own          that is an App
 ```
 
-- The **driver** owns everything that touches the machine. There is one per worker, on its own `SO_REUSEPORT` listeners.
+- The **driver** owns everything that touches the machine. There is one per worker, on its own `SO_REUSEPORT` listeners. On Linux it uses `io_uring` where the kernel offers it and epoll where not, and elsewhere kqueue. Protocols cannot tell.
 - A **protocol** turns bytes into requests and replies into bytes. A worker has one value of it for all its connections, told apart by a small slot number.
 - An **application** answers requests, and cannot tell which protocol carried them.
 
@@ -173,6 +174,7 @@ In a pattern, `{name}` matches one segment and a final `{name*}` matches the res
 |---|---|
 | `reply.body`, `reply.status`, `reply.content_type` | set directly |
 | `reply.json(value)` | any type with `@derive(std.Json)` |
+| `reply.document(doc)` | a `bloodline.json.Document` |
 | `reply.header("cache-control", b"no-store")` | fails rather than let a value end its line |
 | `reply.file(req, "public", path)` | a static file, never from outside the directory |
 | `reply.fail(404)` | a status with its reason |
@@ -193,6 +195,20 @@ priv fn add(mut s: Notes, req: bloodline.web.Request, mut reply: bloodline.web.R
     s.notes.push(move note)
 }
 ```
+
+To take JSON apart and send it back, keep a `bloodline.json.Document` in the state. It copies what it parses and reuses its memory for the next request, which makes it faster than `req.json()`:
+
+```blood
+priv fn backwards(mut s: Lists, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    s.doc.parse(req.body) catch { bloodline.json.Malformed { .. } => return reply.fail(400) }
+    let list = s.doc.root()
+    if !(list.kind() is .List) { return reply.fail(422) }
+    s.doc.reverse(list, 0, list.len())
+    reply.document(s.doc)
+}
+```
+
+It refuses nesting deeper than 128 and numbers too large for an `f64`. To write JSON piece by piece, take `reply.json_writer()` and hand it to `reply.send_json`.
 
 **State is per worker and per port.** Workers share nothing, and `ByPort` boots an application for each side, so a counter kept in a `Site` counts one port on one core. That suits caches and parsed data. Keep what must be shared somewhere else.
 
@@ -270,6 +286,7 @@ The last type is the TLS provider: `bloodline.tls.Tls13`, or `bloodline.NoTls` f
 | `read_max` | 64 KiB | most read from a connection in one go |
 | `parked_max` | 256 KiB | most input held while an answer waits on a timer |
 | `backlog` | 4096 | connections the kernel queues |
+| `ring` | `true` | use `io_uring` where there is one |
 
 ### Testing an application
 
@@ -305,6 +322,8 @@ curl 'localhost:8080/baseline11?a=13&b=42'    # 55
 ```
 
 Each connection takes a descriptor, so raise `nofile` to suit. When they run out, new connections wait in the kernel's queue and the open ones carry on.
+
+Docker's default seccomp profile blocks `io_uring`, so there the server uses epoll. `--security-opt seccomp=unconfined` allows it, but lifts every other restriction of that profile too. A profile of your own that adds only the `io_uring` calls is the safer way. On an ARM laptop the ring gained a few percent on small answers and cost about as much on large JSON bodies, and with several thousand connections per worker epoll was faster, so measure before you go out of your way for it.
 
 ### WebSocket
 
@@ -399,7 +418,7 @@ Give the listener `tls: true` and it runs over TLS unchanged, offering the names
 | `python3 bench/smoke.py` | end-to-end checks against a running server |
 | `python3 bench/limits.py <binary>` | running out of descriptors, and downloads longer than the idle limit |
 | `python3 bench/greeter.py <binary>` | what a protocol may ask for as a connection opens; build `greeter.main` for it |
-| `bench/conform.sh <image>` | h2spec and Autobahn. Http11Probe runs from an HttpArena checkout, with `scripts/spec.sh` |
+| `bench/conform.sh <image>` | h2spec and Autobahn, on epoll, or on `io_uring` with `RING=1`. Http11Probe runs from an HttpArena checkout, with `scripts/spec.sh` |
 | `bench/compare.sh "<images>" "<profiles>"` | the benchmarks above |
 
 The last two need Docker and a checkout of [HttpArena](https://github.com/http-arena/HttpArena) at `$ARENA` or `/tmp/arena-src`.
