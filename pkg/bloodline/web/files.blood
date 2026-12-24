@@ -1,0 +1,119 @@
+namespace bloodline.web
+
+priv fn weight_is_zero(params: [u8]) -> bool {
+    let at = std.num.min(params.find(0, params.len(), b"q="), params.find(0, params.len(), b"Q="))
+    if at == params.len() { return false }
+    for c in params[at + 2..] {
+        if c == ';' || c == ' ' { break }
+        if c != '0' && c != '.' { return false }
+    }
+    true
+}
+
+/// Which of `bloodline.BROTLI` and `bloodline.GZIP` an `Accept-Encoding` value takes.
+pub fn codings(accept: [u8]) -> u8 {
+    let out: u8 = 0
+    let at: u64 = 0
+    while at < accept.len() {
+        let end = accept.find_byte(at, accept.len(), ',')
+        let semi = accept.find_byte(at, end, ';')
+        let name = trim(accept[at..semi])
+        if !weight_is_zero(accept[semi..end]) {
+            if same_name(name, b"br") { out = out | bloodline.BROTLI }
+            else if same_name(name, b"gzip") { out = out | bloodline.GZIP }
+        }
+        at = end + 1
+    }
+    out
+}
+
+pub fn Request.codings(r: Request) -> u8 { codings(r.header(b"accept-encoding") ?? b"none") }
+
+/// The media type a file name's extension stands for.
+pub fn media_type(name: [u8]) -> str {
+    let dot = name.len()
+    while dot > 0 && name[dot - 1] != '.' && name[dot - 1] != '/' { dot -= 1 }
+    if dot == 0 || name[dot - 1] != '.' { return "application/octet-stream" }
+    match std.bytes.to_str(name[dot..]) ?? "" {
+        "html" | "htm" => "text/html"
+        "css" => "text/css"
+        "js" | "mjs" => "application/javascript"
+        "json" | "map" => "application/json"
+        "svg" => "image/svg+xml"
+        "webp" => "image/webp"
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "avif" => "image/avif"
+        "ico" => "image/x-icon"
+        "woff2" => "font/woff2"
+        "woff" => "font/woff"
+        "ttf" => "font/ttf"
+        "txt" | "md" => "text/plain"
+        "xml" => "application/xml"
+        "pdf" => "application/pdf"
+        "wasm" => "application/wasm"
+        "mp4" => "video/mp4"
+        "webm" => "video/webm"
+        _ => "application/octet-stream"
+    }
+}
+
+/// `raw`, percent-decoded, as a relative path that cannot leave the directory it is joined to.
+/// `None` for `..` and `.` segments, empty ones, backslashes, NULs and text that is not UTF-8.
+pub fn safe_path(raw: [u8]) -> Option<str> {
+    let .Some(d) = percent_decode(raw, false) else { return .None }
+    let p = d.view_of()
+    let at: u64 = 0
+    if p.len() == 0 || p.len() > 1024 { return .None }
+    for c in p { if c < ' ' || c == '\\' || c == 127 { return .None } }
+    while at <= p.len() {
+        let end = p.find_byte(at, p.len(), '/')
+        let seg = p[at..end]
+        if seg.len() == 0 || seg.eq(b".") || seg.eq(b"..") { return .None }
+        at = end + 1
+    }
+    (try std.bytes.to_str(p)).ok()
+}
+
+/// Answers with the file `raw` names under `root`: pre-compressed siblings where the client takes
+/// them, an ETag, and 304 when the client already has it. 404 for anything else. The driver finds the
+/// file after every middleware has run, so `Middleware.after` sees status 200.
+pub fn Reply.file(mut r: Reply, req: Request, root: str, raw: [u8]) {
+    let .Some(path) = safe_path(raw) else {
+        r.fail(404)
+        return
+    }
+    r.content_type = media_type(path)
+    r.unless = std.bytes.to_str(req.header(b"if-none-match") ?? b"") ?? ""
+    r.file = .Some(bloodline.FileAsk { path: "$root/$path", codings: req.codings(), unless: r.unless.clone(), head_only: req.method.eq(b"HEAD") })
+}
+
+/// Whether a file is still to come.
+pub fn Reply.has_file(r: Reply) -> bool { r.file is .Some(_) }
+
+/// Hands the driver the file this answer waits for.
+pub fn Reply.take_file(mut r: Reply) -> Option<bloodline.FileAsk> { std.mem.replace(mut r.file, .None) }
+
+/// Completes an answer whose file has come. Returns whether to send the file's contents, rather
+/// than `r.body`.
+pub fn Reply.with_file(mut r: Reply, f: bloodline.File) -> bool {
+    if !f.found {
+        r.fail(if f.busy { 503 } else { 404 })
+        return false
+    }
+    r.headers.push_bytes(b"etag: ")
+    r.headers.push_bytes(f.etag)
+    r.headers.push_bytes(b"\r\nvary: accept-encoding\r\n")
+    let held: [u8] = r.unless
+    if held.eq(b"*") || held.find(0, held.len(), f.etag) < held.len() {
+        r.status = 304
+        return false
+    }
+    if f.coding.len() > 0 {
+        r.headers.push_bytes(b"content-encoding: ")
+        r.headers.push_bytes(f.coding)
+        r.headers.push_bytes(b"\r\n")
+    }
+    true
+}

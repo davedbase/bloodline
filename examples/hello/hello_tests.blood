@@ -1,0 +1,17 @@
+namespace hello
+
+/// What the application answers to `wire`, with no network in between.
+priv fn talk(wire: str) -> str fails { bloodline.BootError } {
+    let h: bloodline.h1.Http1<bloodline.web.Router<Hello>, bloodline.h1.NoUpgrade> = bloodline.h1.Http1.boot(bloodline.Boot { worker: 0, seed: [0; 32], values: Map.new() })?
+    let out = bloodline.Out.new()
+    h.opened(0, 0, mut out)
+    let _ = h.received(0, wire, mut out)
+    out.tx.to_str() ?? ""
+}
+
+test "a visitor is greeted by name, and counted" {
+    let one = "GET /hello/ada HTTP/1.1\r\nhost: x\r\n\r\n"
+    let got = talk("$one$one")?
+    assert got.starts_with("HTTP/1.1 200")
+    assert got.ends_with("{\"hello\":\"ada\",\"visits\":2}")
+}

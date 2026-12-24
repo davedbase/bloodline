@@ -1,0 +1,150 @@
+namespace bloodline.web
+
+/// What a handler answers. One per worker, cleared between requests, so its buffers keep their room.
+pub struct Reply {
+    pub status: u16 = 200
+    pub content_type: str = "text/plain"
+    pub body: std.bytes.Bytes
+    /// Further header lines, lower case and each ending in CRLF; `header` adds them.
+    priv headers: std.bytes.Bytes
+    /// Hold the answer back this long.
+    pub delay_ms: u64 = 0
+    /// A file to answer with in place of `body`; `file` sets it.
+    priv file: Option<bloodline.FileAsk> = .None
+    /// A guard has answered.
+    priv answered: bool = false
+    /// The validators the client already holds.
+    priv unless: str = ""
+    /// About the longest of the recent JSON answers: the room `json` starts the next one with.
+    priv json_len: u64 = 256
+}
+
+pub struct BadHeader { pub name: str }
+
+pub fn Reply.new() -> Reply {
+    Reply { body: std.bytes.Bytes.with_capacity(65536), headers: std.bytes.Bytes.new() }
+}
+
+pub fn Reply.clear(mut r: Reply) {
+    r.status = 200
+    r.content_type = "text/plain"
+    r.body.clear()
+    r.headers.clear()
+    r.delay_ms = 0
+    r.file = .None
+    r.answered = false
+    r.unless = ""
+}
+
+/// Answers `status` with its reason as text, dropping what was built so far except the header lines:
+/// those may be a middleware's.
+pub fn Reply.fail(mut r: Reply, status: u16) {
+    r.content_type = "text/plain"
+    r.body.clear()
+    r.delay_ms = 0
+    r.file = .None
+    r.status = status
+    r.body.push_str(reason(status))
+    r.answered = true
+}
+
+/// From a guard: this is the answer, and nothing further runs.
+pub fn Reply.stop(mut r: Reply) { r.answered = true }
+
+pub fn Reply.is_answered(r: Reply) -> bool { r.answered }
+
+/// Whether `v` may stand as a field value: visible ASCII, spaces and tabs within, and UTF-8.
+pub fn is_field_value(v: [u8]) -> bool {
+    if v.len() > 0 && (v[0] <= ' ' || v[v.len() - 1] <= ' ') { return false }
+    for c in v { if (c < ' ' && c != '\t') || c == 127 { return false } }
+    true
+}
+
+pub fn Reply.header(mut r: Reply, name: str, value: [u8]) fails { BadHeader } {
+    let n: [u8] = name
+    if n.len() == 0 || !is_field_value(value) { fail BadHeader { name: name.clone() } }
+    for c in n { if !bloodline.h1.is_token(c) { fail BadHeader { name: name.clone() } } }
+    for c in n { r.headers.push_byte(lower(c)) }
+    r.headers.push_bytes(b": ")
+    r.headers.push_bytes(value)
+    r.headers.push_bytes(b"\r\n")
+}
+
+/// Answers `x` as JSON. Encoding reports the room it needed when it was given too little, so an answer
+/// no longer than expected is written in one pass, and any other in two.
+pub fn Reply.json<T: std.Json>(mut r: Reply, x: T) {
+    r.content_type = "application/json"
+    let room = r.json_len
+    let need: u64 = 0
+    loop {
+        r.body.resize(room, 0)
+        need = 0
+        {
+            let into: [u8] = r.body.slice_mut(0, room)
+            std.Json.to_json(x, mut into, mut need)
+        }
+        if need <= room { break }
+        room = need
+    }
+    r.body.truncate(need)
+    // Jumps to a longer answer with room to spare, and comes down by a sixteenth at a time.
+    let ample = need + need / 8 + 256
+    let lower = r.json_len - r.json_len / 16
+    r.json_len = if ample > lower { ample } else { lower }
+}
+
+/// A JSON writer over this answer's buffer, for `send_json` to take back.
+pub fn Reply.json_writer(mut r: Reply) -> std.json.Writer {
+    r.body.clear()
+    std.json.Writer.from_bytes(std.mem.replace(mut r.body, std.bytes.Bytes.new()))
+}
+
+/// Answers what `w` holds: one whole value.
+pub fn Reply.send_json(mut r: Reply, move w: std.json.Writer) requires w.depth() == 0 {
+    r.content_type = "application/json"
+    r.body = w.finish_bytes()
+}
+
+/// The header lines `header` added.
+pub fn Reply.header_lines(r: Reply) -> [u8] from { r } { r.headers.view_of() }
+
+pub fn reason(status: u16) -> str {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        413 => "Content Too Large"
+        415 => "Unsupported Media Type"
+        422 => "Unprocessable Content"
+        426 => "Upgrade Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        505 => "HTTP Version Not Supported"
+        _ => "Status"
+    }
+}
+
+/// Whether an answer with this status never has a body.
+pub fn is_bodiless(status: u16) -> bool { status == 204 || status == 304 }
+
+/// Request handling, whatever carried the request.
+pub trait App {
+    fn boot(b: bloodline.Boot) -> Self fails { bloodline.BootError }
+    fn handle(mut a: Self, req: Request, mut reply: Reply)
+}

@@ -1,0 +1,58 @@
+namespace bloodline.web
+
+/// A step around an application. `With<A, With<B, App>>` runs A before B, and after it on the way out.
+pub trait Middleware {
+    fn boot(b: bloodline.Boot) -> Self fails { bloodline.BootError }
+    /// Return `false` to answer with `reply` as it stands; `after` still runs, here and further out.
+    fn before(mut m: Self, req: Request, mut reply: Reply) -> bool
+    fn after(mut m: Self, req: Request, mut reply: Reply)
+}
+
+pub struct With<M, A> { pub step: M, pub app: A }
+
+impl<M: Middleware, A: App> App for With<M, A> {
+    fn boot(b: bloodline.Boot) -> With<M, A> fails { bloodline.BootError } {
+        let step: M = M.boot(b)?
+        let app: A = A.boot(b)?
+        With<M, A> { step: move step, app: move app }
+    }
+    fn handle(mut w: With<M, A>, req: Request, mut reply: Reply) {
+        if w.step.before(req, mut reply) { w.app.handle(req, mut reply) }
+        w.step.after(req, mut reply)
+    }
+}
+
+/// Compresses answers for clients that take gzip. `Boot.values` may set `gzip.level` (1 to 9).
+/// Leave it off routes that echo a secret beside text an attacker chooses (BREACH).
+pub struct Gzip {
+    priv level: u8
+    priv scratch: std.compress.deflate.CompressScratch
+    priv out: Vec<u8>
+}
+
+priv const GZIP_MIN: u64 = 256
+
+priv fn compresses(content_type: str) -> bool {
+    content_type.starts_with("text/") || content_type.starts_with("application/json") || content_type.starts_with("application/javascript")
+        || content_type.starts_with("application/xml") || content_type.starts_with("image/svg")
+}
+
+impl Middleware for Gzip {
+    fn boot(b: bloodline.Boot) -> Gzip fails { bloodline.BootError } {
+        let level = std.num.parse_u64(b.values.lookup_str("gzip.level") ?? "6") ?? 0
+        if level < 1 || level > 9 { fail bloodline.BootError { reason: "gzip.level is 1 to 9" } }
+        Gzip { level: level.to_u8(), scratch: std.compress.deflate.CompressScratch.new(), out: [] }
+    }
+    fn before(mut _g: Gzip, _req: Request, mut _reply: Reply) -> bool { true }
+    fn after(mut g: Gzip, req: Request, mut reply: Reply) {
+        if reply.body.len() < GZIP_MIN || reply.status != 200 || !compresses(reply.content_type) { return }
+        if reply.headers.view_of().find(0, reply.headers.len(), b"content-encoding: ") < reply.headers.len() { return }
+        reply.headers.push_bytes(b"vary: accept-encoding\r\n")
+        if (req.codings() & bloodline.GZIP) == 0 { return }
+        g.out.clear()
+        let _ = std.compress.gzip.compress_level_with_scratch_into(reply.body, g.level, mut g.scratch, mut g.out)
+        reply.body.clear()
+        reply.body.push_bytes(g.out)
+        reply.headers.push_bytes(b"content-encoding: gzip\r\n")
+    }
+}

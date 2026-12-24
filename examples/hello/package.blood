@@ -1,0 +1,9 @@
+/// The README's example.
+Package {
+    name: "hello"
+    entry: "hello.main"
+    deps: [
+        Dep { name: "bloodline", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodline.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

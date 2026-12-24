@@ -1,0 +1,15 @@
+namespace kv
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { std.tasks.PoolTasks } {
+        let cfg = bloodline.ServeConfig { listeners: [bloodline.Listen { port: 3010 }], values: Map.new() }
+        let stop = std.sync.Atomic.new(false)
+        try {
+            bloodline.serve<Kv, bloodline.NoTls>(1, cfg, stop)?
+            0
+        } catch { std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("kv: $kind $path")
+            1
+        } }
+    }
+}

@@ -1,0 +1,56 @@
+/// The README's example: routes, a guard, JSON, a delay and static files, on HTTP/1.1 and HTTP/2.
+namespace hello
+
+@derive(std.Json)
+pub struct Greeting { pub hello: str, pub visits: u64 }
+
+/// One per worker. Workers share nothing, so there is nothing to lock.
+pub struct Hello { priv visits: u64 }
+
+priv fn greet(mut s: Hello, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    s.visits += 1
+    let name = std.bytes.to_str(req.path_param("name") ?? b"") ?? "stranger"
+    reply.json(Greeting { hello: name, visits: s.visits })
+}
+
+priv fn asset(mut _s: Hello, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    reply.file(req, "public", req.path_param("path") ?? b"")
+}
+
+/// Runs before the handler. Answering here ends the request.
+priv fn members_only(mut _s: Hello, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    if req.header(b"authorization") is .None { reply.fail(401) }
+}
+
+impl bloodline.web.Site for Hello {
+    fn boot(_b: bloodline.Boot) -> Hello fails { bloodline.BootError } { Hello { visits: 0 } }
+    fn call(mut s: Hello, run: fn(mut Hello, bloodline.web.Request, mut bloodline.web.Reply), req: bloodline.web.Request, mut reply: bloodline.web.Reply) { run(mut s, req, mut reply) }
+    fn routes() -> Vec<bloodline.web.Route<Hello>> {
+        [
+            bloodline.web.Route { method: "GET", pattern: "/hello/{name}", run: greet }
+            bloodline.web.Route { method: "GET", pattern: "/members/{name}", run: greet, guards: [members_only] }
+            bloodline.web.Route { method: "GET", pattern: "/files/{path*}", run: asset }
+        ]
+    }
+}
+
+/// HTTP/1.1 on 3000 and HTTP/2 without TLS on 3001, both with gzip.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { std.tasks.PoolTasks } {
+        let cfg = bloodline.ServeConfig {
+            listeners: [bloodline.Listen { port: 3000 }, bloodline.Listen { port: 3001 }]
+            values: Map.new()
+        }
+        let stop = std.sync.Atomic.new(false)
+        try {
+            bloodline.serve<bloodline.ByPort<
+                bloodline.h1.Http1<bloodline.web.With<bloodline.web.Gzip, bloodline.web.Router<Hello>>, bloodline.h1.NoUpgrade>,
+                bloodline.h2.Http2<bloodline.web.With<bloodline.web.Gzip, bloodline.web.Router<Hello>>>,
+            >, bloodline.tls.Tls13>(4, cfg, stop)?
+            0
+        } catch { std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("hello: $kind $path")
+            1
+        } }
+    }
+}

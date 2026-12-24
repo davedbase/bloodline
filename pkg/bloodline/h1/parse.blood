@@ -1,0 +1,200 @@
+namespace bloodline.h1
+
+/// Largest request head accepted.
+pub const HEAD_MAX: u64 = 16384
+/// Largest request body accepted.
+pub const BODY_MAX: u64 = 33_554_432
+
+/// Where a request's parts lie in the receive buffer.
+@derive(Copy)
+pub struct Head {
+    pub method_end: u64
+    /// The path is `path_at..path_end`, or `/` when that is empty.
+    pub path_at: u64
+    pub path_end: u64
+    pub target_end: u64
+    pub head_at: u64
+    /// First byte after the blank line.
+    pub end: u64
+    pub body_len: u64 = 0
+    pub chunked: bool = false
+    pub close: bool = false
+    /// HTTP/1.0, which wants to be told that a connection stays open.
+    pub old: bool = false
+    pub upgrade: bool = false
+    pub expect: bool = false
+}
+
+pub enum Parsed { More, Bad { status: u16 }, Ready { head: Head } }
+
+/// RFC 9110 `tchar`.
+@inline
+pub fn is_token(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '^'
+        || c == '`' || c == '|' || c == '~'
+}
+
+/// Whether the comma-separated list `v` names `word` (lower case).
+pub fn has_word(v: [u8], word: [u8]) -> bool {
+    let at: u64 = 0
+    while at < v.len() {
+        let end = v.find_byte(at, v.len(), ',')
+        if bloodline.web.same_name(bloodline.web.trim(v[at..end]), word) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// Parses one request head at the front of `rx`. Strict where leniency lets two servers disagree
+/// about where a request ends: bare LF, space before a colon, folded lines, repeated or malformed
+/// Content-Length, and Content-Length beside Transfer-Encoding are all refused.
+pub fn parse_head(rx: [u8]) -> Parsed {
+    let n = rx.len()
+    let limit = std.num.min(n, HEAD_MAX)
+    let line_end = rx.find_byte(0, limit, '\n')
+    if line_end == limit {
+        return if n >= HEAD_MAX { .Bad(431) } else { .More }
+    }
+    if line_end < 14 || rx[line_end - 1] != '\r' { return .Bad(400) }
+    let method_end = rx.find_byte(0, line_end, ' ')
+    if method_end == 0 || method_end > 16 { return .Bad(400) }
+    for i in 0..method_end { if !is_token(rx[i]) { return .Bad(400) } }
+    // `... SP HTTP/1.x CR LF`: the version is always the last nine bytes before the CR.
+    let ver = line_end - 9
+    if ver <= method_end + 1 || rx[ver - 1] != ' ' { return .Bad(400) }
+    if !rx[ver..ver + 5].eq(b"HTTP/") { return .Bad(400) }
+    if rx[ver + 5] != '1' || rx[ver + 6] != '.' { return .Bad(505) }
+    let minor = rx[ver + 7]
+    if minor != '1' && minor != '0' { return .Bad(505) }
+    let target_at = method_end + 1
+    let target_end = ver - 1
+    let path_at = target_at
+    if rx[target_at] == '*' {
+        if target_end != target_at + 1 || !rx[0..method_end].eq(b"OPTIONS") { return .Bad(400) }
+    } else if rx[target_at] != '/' {
+        // `http://host/path`, which RFC 9112 has every server accept.
+        let scheme_end = rx.find_byte(target_at, target_end, ':')
+        let scheme = rx[target_at..scheme_end]
+        if !bloodline.web.same_name(scheme, b"http") && !bloodline.web.same_name(scheme, b"https") { return .Bad(400) }
+        if target_end - scheme_end < 4 || rx[scheme_end + 1] != '/' || rx[scheme_end + 2] != '/' { return .Bad(400) }
+        let query = rx.find_byte(scheme_end + 3, target_end, '?')
+        path_at = rx.find_byte(scheme_end + 3, query, '/')
+        if path_at == scheme_end + 3 { return .Bad(400) }
+    }
+    let path_end = target_end
+    for i in target_at..target_end {
+        let c = rx[i]
+        if c <= ' ' || c >= 127 { return .Bad(400) }
+        if c == '?' && path_end == target_end { path_end = i }
+    }
+    let h = Head { method_end, path_at, path_end, target_end, head_at: line_end + 1, end: 0, close: minor == '0', old: minor == '0' }
+    let has_len = false
+    let has_host = false
+    let at = line_end + 1
+    loop {
+        if at >= limit { return if n >= HEAD_MAX { .Bad(431) } else { .More } }
+        let end = rx.find_byte(at, limit, '\n')
+        if end == limit { return if n >= HEAD_MAX { .Bad(431) } else { .More } }
+        if end == at || rx[end - 1] != '\r' { return .Bad(400) }
+        if end == at + 1 {
+            h.end = end + 1
+            break
+        }
+        let colon = at
+        while is_token(rx[colon]) { colon += 1 }
+        if colon == at || rx[colon] != ':' { return .Bad(400) }
+        for i in colon + 1..end - 1 {
+            let c = rx[i]
+            if (c < ' ' && c != '\t') || c == 127 { return .Bad(400) }
+        }
+        let name = rx[at..colon]
+        // Only these lengths can be a header the framing depends on.
+        match name.len() {
+            4 => if bloodline.web.same_name(name, b"host") {
+                if has_host { return .Bad(400) }
+                has_host = true
+            }
+            6 => if bloodline.web.same_name(name, b"expect") {
+                h.expect = minor == '1' && bloodline.web.same_name(bloodline.web.trim(rx[colon + 1..end - 1]), b"100-continue")
+            }
+            7 => if bloodline.web.same_name(name, b"upgrade") { h.upgrade = minor == '1' }
+            10 => if bloodline.web.same_name(name, b"connection") {
+                let v = bloodline.web.trim(rx[colon + 1..end - 1])
+                if has_word(v, b"close") { h.close = true } else if has_word(v, b"keep-alive") { h.close = false }
+            }
+            14 => if bloodline.web.same_name(name, b"content-length") {
+                let v = bloodline.web.trim(rx[colon + 1..end - 1])
+                if has_len || v.len() == 0 || v[0] == '-' { return .Bad(400) }
+                let .Some(len) = bloodline.web.parse_int(v) else { return .Bad(400) }
+                has_len = true
+                h.body_len = len.to_u64()
+            }
+            17 => if bloodline.web.same_name(name, b"transfer-encoding") {
+                if h.chunked || minor == '0' { return .Bad(400) }
+                if !bloodline.web.same_name(bloodline.web.trim(rx[colon + 1..end - 1]), b"chunked") { return .Bad(501) }
+                h.chunked = true
+            }
+            _ => {}
+        }
+        at = end + 1
+    }
+    if h.chunked && has_len { return .Bad(400) }
+    if minor == '1' && !has_host { return .Bad(400) }
+    if h.body_len > BODY_MAX { return .Bad(413) }
+    .Ready(h)
+}
+
+pub enum Chunks { More, Bad { status: u16 }, Done { end: u64 } }
+
+@inline
+priv fn hex(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else {
+        let l = c | 0x20
+        if l >= 'a' && l <= 'f' { (l - 'a').to_u64() + 10 } else { 16 }
+    }
+}
+
+/// Most bytes of chunk sizes and extensions accepted around one body.
+priv const FRAMING_MAX: u64 = 16_777_216
+
+/// Appends to `body` the chunks at `rx[next..]` of a body that began at `from`. On `More`, `next` is
+/// the first chunk not yet decoded: call again with it, and the same `body`, once more has arrived.
+pub fn read_chunks(rx: [u8], from: u64, mut next: u64, mut body: std.bytes.Bytes) -> Chunks {
+    let at = next
+    loop {
+        next = at
+        if at - from - body.len() > FRAMING_MAX { return .Bad(413) }
+        let end = rx.find_byte(at, rx.len(), '\n')
+        if end == rx.len() { return if end - at > 1024 { .Bad(400) } else { .More } }
+        if end == at || rx[end - 1] != '\r' { return .Bad(400) }
+        let size: u64 = 0
+        let i = at
+        while i < end - 1 {
+            let d = hex(rx[i])
+            if d == 16 { break }
+            size = size * 16 + d
+            if size > BODY_MAX { return .Bad(413) }
+            i += 1
+        }
+        if i == at || (i < end - 1 && rx[i] != ';') { return .Bad(400) }
+        at = end + 1
+        if size == 0 { break }
+        if body.len() + size > BODY_MAX { return .Bad(413) }
+        if rx.len() < at + size + 2 { return .More }
+        body.push_bytes(rx[at..at + size])
+        at += size
+        if rx[at] != '\r' || rx[at + 1] != '\n' { return .Bad(400) }
+        at += 2
+    }
+    // Trailers are read past and dropped.
+    let trailers = at
+    loop {
+        let end = rx.find_byte(at, rx.len(), '\n')
+        if end - trailers > HEAD_MAX { return .Bad(431) }
+        if end == rx.len() { return .More }
+        if end == at || rx[end - 1] != '\r' { return .Bad(400) }
+        if end == at + 1 { return .Done(end + 1) }
+        at = end + 1
+    }
+}

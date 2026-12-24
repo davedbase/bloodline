@@ -1,0 +1,150 @@
+namespace bloodline.tls
+
+priv const NONE: u32 = 0xffff_ffff
+
+priv struct Conn {
+    priv hs: Option<bloodline.tlscore.ServerHandshake>
+    /// Its place in `Tls13.sessions` once the handshake is done.
+    priv session: u32 = NONE
+    /// A record not yet whole.
+    priv rx: std.bytes.Bytes
+}
+
+/// TLS 1.3 in Blood. Sessions are not resumed.
+pub struct Tls13 {
+    priv servers: Vec<Option<bloodline.tlscore.TlsServer>>
+    priv conns: Vec<Conn>
+    priv free: Vec<u32>
+    /// Worked on where they lie. One that is over stays, its keys wiped, until its place is needed.
+    priv sessions: Vec<bloodline.tlscore.Session>
+    priv spare: Vec<u32>
+}
+
+priv fn server_of(id: bloodline.Identity) -> bloodline.tlscore.TlsServer fails { bloodline.BootError } {
+    try {
+        let own = bloodline.tlscore.ServerIdentity.from_pem(id.cert_pem, id.key_pem, [])?
+        bloodline.tlscore.TlsServer.from_config(bloodline.tlscore.ServerConfig { identities: [move own], fallback: .Some(0), alpn: id.alpn.clone() })?
+    } catch { e => fail bloodline.BootError { reason: "certificate or key refused: $e" } }
+}
+
+/// Takes what `rx` holds of whole records.
+priv fn read_records(mut s: bloodline.tlscore.Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bloodline.Fed {
+    loop {
+        match try s.open(mut rx, mut plain, mut tx) {
+            .Ok(.NeedMore) => return bloodline.Fed { ready: true }
+            .Ok(.PeerClosed) => return bloodline.Fed { ready: true, ended: true }
+            .Ok(_) => {}
+            .Err(_) => return bloodline.Fed { failed: true }
+        }
+    }
+}
+
+/// Keeps a session, and says where.
+priv fn keep(mut t: Tls13, move s: bloodline.tlscore.Session) -> u32 {
+    match try t.spare.pop() {
+        .Ok(at) => {
+            let old = std.mem.replace(mut t.sessions[at.to_u64()], move s)
+            old.abort()
+            at
+        }
+        .Err(_) => {
+            t.sessions.push_linear(move s)
+            (t.sessions.len_linear() - 1).to_u32()
+        }
+    }
+}
+
+priv fn work(mut t: Tls13, i: u64, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bloodline.Fed {
+    if t.conns[i].session == NONE {
+        let waiting = std.mem.replace(mut t.conns[i].hs, .None)
+        let .Some(hs) = move waiting else { return bloodline.Fed { failed: true } }
+        match move (try hs.step(mut rx, mut tx)) {
+            .Err(_) => return bloodline.Fed { failed: true }
+            .Ok(.NeedMore { hs: next }) => {
+                let none = std.mem.replace(mut t.conns[i].hs, .Some(move next))
+                if move none is .Some(h) { let _ = h.abort() }
+                return bloodline.Fed {}
+            }
+            .Ok(.Established { session, .. }) => t.conns[i].session = keep(mut t, move session)
+        }
+    }
+    read_records(mut t.sessions[t.conns[i].session.to_u64()], mut rx, mut plain, mut tx)
+}
+
+impl bloodline.Crypt for Tls13 {
+    fn boot(ids: Vec<Option<bloodline.Identity>>) -> Tls13 fails { bloodline.BootError } {
+        let servers = Vec.new_linear<Option<bloodline.tlscore.TlsServer>>()
+        errdefer Vec.drain_with(move servers) { move s => if move s is .Some(x) { x.close() } }
+        for id in ids {
+            match id {
+                .Some(own) => servers.push_linear(.Some(server_of(own)?))
+                .None => servers.push_linear(.None)
+            }
+        }
+        Tls13 { servers: move servers, conns: Vec.new_linear<Conn>(), free: [], sessions: Vec.new_linear<bloodline.tlscore.Session>(), spare: [] }
+    }
+
+    fn open(mut t: Tls13, port: u64, seed: [u8; 32]) -> u64 {
+        let hs: Option<bloodline.tlscore.ServerHandshake> = if t.servers[port] is .Some(s) { .Some(s.handshake(seed)) } else { .None }
+        match try t.free.pop() {
+            .Ok(i) => {
+                let old = std.mem.replace(mut t.conns[i.to_u64()].hs, move hs)
+                if move old is .Some(h) { let _ = h.abort() }
+                i.to_u64()
+            }
+            .Err(_) => {
+                t.conns.push_linear(Conn { hs: move hs, rx: std.bytes.Bytes.new() })
+                t.conns.len_linear() - 1
+            }
+        }
+    }
+
+    fn feed(mut t: Tls13, conn: u64, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bloodline.Fed {
+        if t.conns[conn].rx.len() == 0 {
+            let f = work(mut t, conn, mut rx, mut plain, mut tx)
+            // Only a record cut short is copied.
+            if rx.len() > 0 && !f.failed && !f.ended { t.conns[conn].rx.push_bytes(rx) }
+            return f
+        }
+        let held = std.mem.replace(mut t.conns[conn].rx, std.bytes.Bytes.new())
+        held.push_bytes(rx)
+        let f = work(mut t, conn, mut held, mut plain, mut tx)
+        t.conns[conn].rx = move held
+        f
+    }
+
+    fn seal(mut t: Tls13, conn: u64, plain: [u8], mut tx: std.bytes.Bytes) -> bool {
+        let at = t.conns[conn].session
+        if at == NONE { return plain.len() == 0 }
+        tx.reserve(bloodline.tlscore.sealed_len(plain.len()))
+        t.sessions[at.to_u64()].seal(plain, mut tx) is .Ok(_)
+    }
+
+    fn shut(mut t: Tls13, conn: u64, mut tx: std.bytes.Bytes) {
+        let at = t.conns[conn].session
+        if at != NONE { t.sessions[at.to_u64()].close_notify_in_place(mut tx) }
+    }
+
+    fn close(mut t: Tls13, conn: u64) {
+        let hs = std.mem.replace(mut t.conns[conn].hs, .None)
+        if move hs is .Some(h) { let _ = h.abort() }
+        t.conns[conn].rx = std.bytes.Bytes.new()
+        let at = t.conns[conn].session
+        if at != NONE {
+            t.sessions[at.to_u64()].mark_failed()
+            t.spare.push(at)
+            t.conns[conn].session = NONE
+        }
+        t.free.push(conn.to_u32())
+    }
+
+    fn stop(move t: Tls13) {
+        let Tls13 { servers, conns, sessions, .. } = t
+        Vec.drain_with(move servers) { move s => if move s is .Some(x) { x.close() } }
+        Vec.drain_with(move conns) { move c =>
+            let Conn { hs, .. } = c
+            if move hs is .Some(h) { let _ = h.abort() }
+        }
+        Vec.drain_with(move sessions) { move s => s.abort() }
+    }
+}

@@ -1,0 +1,236 @@
+namespace bloodline
+
+pub const GZIP: u8 = 1
+pub const BROTLI: u8 = 2
+
+/// The most of a file one `loaded` carries.
+pub const PIECE: u64 = 262144
+/// Larger files are read a piece at a time and never kept.
+priv const KEEP_EACH: u64 = 1_048_576
+
+/// A file a protocol wants sent. The driver answers through `Protocol.loaded` before anything else.
+pub struct FileAsk {
+    /// Already checked: the driver opens exactly this.
+    pub path: str
+    /// Which pre-compressed siblings (`.br`, `.gz`) will do, as `BROTLI | GZIP`.
+    pub codings: u8 = 0
+    /// Where to read from.
+    pub from: u64 = 0
+    /// The most to read, if less than `PIECE`.
+    pub most: u64 = PIECE
+    /// Not empty: only this version of the file, by its etag, so that pieces belong together.
+    pub same: str = ""
+    /// The client's `If-None-Match`. A version it names needs no contents.
+    pub unless: str = ""
+    /// Only the length and validator are wanted.
+    pub head_only: bool = false
+    /// Handed back in `File`.
+    pub tag: u64 = 0
+}
+
+/// Next to nothing of a file is ever copied to say what it is: this borrows from the driver's store.
+@derive(Copy)
+pub struct File {
+    /// Whether it is a regular file, and the version asked for.
+    pub found: bool
+    /// It could not be read just now, for want of descriptors or memory.
+    pub busy: bool
+    pub len: u64
+    pub from: u64
+    /// At most `PIECE` bytes, and `FileAsk.most`, at `from`.
+    pub body: [u8]
+    /// The file chosen, sibling or not.
+    pub path: [u8]
+    /// Empty, `br` or `gzip`.
+    pub coding: [u8]
+    /// A strong validator, quotes included.
+    pub etag: [u8]
+    pub tag: u64
+}
+
+priv struct Known {
+    priv path: str = ""
+    priv len: u64 = 0
+    priv modified: i64 = 0
+    priv changed: i64 = 0
+    priv inode: u64 = 0
+    priv etag: str = ""
+    priv body: std.bytes.Bytes
+}
+
+/// What an ask came to earlier in the same turn.
+@derive(Copy)
+priv struct Recent { priv turn: u64, priv codings: u8, priv kept: u64, priv coding: u64 }
+
+/// File contents by path, one store per worker. Requests fill it, and every request checks the disk
+/// first, so a replaced file is served from its next request on.
+pub struct Files {
+    priv at: Map<str, u64>
+    priv kept: Vec<Known>
+    priv held: u64 = 0
+    priv keep_max: u64
+    /// Everything a turn answers had arrived before it began, so one look at the disk does for all of it.
+    priv turn: u64 = 0
+    priv recent: Map<str, Recent>
+    priv path: str = ""
+    /// A descriptor held in reserve, or -1. Connections may take all the others, and a download
+    /// already begun must still be able to open its file.
+    priv spare: i32 = -1
+    /// A file that is not kept, and the piece of it last read.
+    priv other: Known
+}
+
+pub fn Files.new(keep_max: u64) -> Files {
+    Files { at: Map.new(), recent: Map.new(), kept: [], keep_max, other: Known { body: std.bytes.Bytes.new() } }
+}
+
+/// Files are looked up afresh from here on.
+pub fn Files.next_turn(mut f: Files) { f.turn += 1 }
+
+@derive(Copy)
+priv enum Got { Kept { at: u64 }, Other, Missing, Busy }
+
+@derive(Copy, Eq)
+priv enum Read { Done, Gone, Busy }
+
+priv fn fresh(k: Known, st: std.sys.Stat) -> bool {
+    k.len == st.len && k.modified == st.modified.ns && k.changed == st.changed.ns && k.inode == st.inode
+}
+
+/// Finds out which file `f.path` is, reading it only if it is small and wanted.
+priv fn look(mut f: Files, ask: FileAsk) -> Got needs { std.sys.Fs } {
+    // Links are followed: one inside a served directory is the operator's to place.
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f.path)) catch { std.sys.IoError { .. } => return .Missing }
+    if st.kind != std.sys.FileKind.File { return .Missing }
+    let known = f.at.lookup_str(f.path) ?? std.u64.MAX
+    if known != std.u64.MAX && fresh(f.kept[known], st) { return .Kept(known) }
+    // The change time too: a rewrite in place can restore the length and the modification time.
+    let k = Known {
+        path: f.path.clone(), len: st.len, modified: st.modified.ns, changed: st.changed.ns, inode: st.inode
+        etag: "\"${st.inode}-${st.len}-${st.modified.ns}-${st.changed.ns}\""
+        body: std.bytes.Bytes.new()
+    }
+    if st.len > std.num.min(KEEP_EACH, f.keep_max / 4) || ask.head_only || ask.unless.contains(k.etag) {
+        f.other = move k
+        return .Other
+    }
+    let body = std.bytes.Bytes.new()
+    match read_range(mut f.spare, k, 0, st.len, mut body) {
+        .Gone => return .Missing
+        .Busy => return .Busy
+        .Done => k.body = move body
+    }
+    if known != std.u64.MAX { f.held -= f.kept[known].body.len() }
+    f.held += k.body.len()
+    if f.held > f.keep_max {
+        f.at.clear()
+        f.recent.clear()
+        f.kept.clear()
+        f.held = k.body.len()
+        known = std.u64.MAX
+    }
+    if known != std.u64.MAX {
+        f.kept[known] = move k
+        return .Kept(known)
+    }
+    f.at.insert(f.path.clone(), f.kept.len())
+    f.kept.push(move k)
+    .Kept(f.kept.len() - 1)
+}
+
+priv fn hold_spare(mut spare: i32) needs { std.sys.Fs } {
+    if spare >= 0 { return }
+    spare = try { std.os.into_raw(std.sys.Fs.open("/dev/null", .Read)?) } catch { std.sys.IoError { .. } => -1 }
+}
+
+/// Appends `want` bytes at `from` of the file `k` to `into`. `Gone` if it cannot be opened, or is no
+/// longer the version `k` describes. With nothing wanted, still tells whether it could be.
+priv fn read_range(mut spare: i32, k: Known, from: u64, want: u64, mut into: std.bytes.Bytes) -> Read needs { std.sys.Fs } {
+    hold_spare(mut spare)
+    let r = read_once(k, from, want, mut into)
+    if r != .Busy || spare < 0 { return r }
+    std.sys.Fs.close_quiet(std.os.from_raw(spare))
+    spare = -1
+    into.clear()
+    r = read_once(k, from, want, mut into)
+    hold_spare(mut spare)
+    r
+}
+
+priv fn read_once(k: Known, from: u64, want: u64, mut into: std.bytes.Bytes) -> Read needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(k.path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if !fresh(k, std.sys.Fs.stat_fd(fd)?) { return .Gone }
+        while into.len() < want {
+            let n = std.sys.Fs.read_at(fd, from + into.len(), want - into.len(), mut into)?
+            if n == 0 { return .Gone }
+        }
+        .Done
+    } catch { std.sys.IoError { kind, .. } => match kind {
+        .Other(code) if code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOMEM => .Busy
+        _ => .Gone
+    } }
+}
+
+/// Reads the piece of `f.other` that `ask` wants.
+priv fn read_piece(mut f: Files, ask: FileAsk) -> Read needs { std.sys.Fs } {
+    let left = f.other.len - std.num.min(ask.from, f.other.len)
+    let want = if ask.head_only || ask.unless.contains(f.other.etag) { 0 } else { std.num.min(std.num.min(PIECE, ask.most), left) }
+    let body = std.mem.replace(mut f.other.body, std.bytes.Bytes.new())
+    body.clear()
+    let r = read_range(mut f.spare, f.other, ask.from, want, mut body)
+    f.other.body = move body
+    r
+}
+
+priv fn known_of(f: Files, got: Got) -> view Known from { f } {
+    match got {
+        .Kept { at } => f.kept[at]
+        _ => f.other
+    }
+}
+
+/// The file `ask` names, by the smallest coding it accepts.
+pub fn Files.load(mut f: Files, ask: FileAsk) -> File from { f } needs { std.sys.Fs } {
+    let got = Got.Missing
+    let coding: u64 = 2
+    if f.recent.lookup_str(ask.path) is .Some(r) {
+        if r.turn == f.turn && r.codings == ask.codings {
+            got = .Kept(r.kept)
+            coding = r.coding
+        }
+    }
+    let known = got is .Kept(_)
+    for c in 0..3 {
+        if known { break }
+        if c == 0 && (ask.codings & BROTLI) == 0 { continue }
+        if c == 1 && (ask.codings & GZIP) == 0 { continue }
+        f.path = if c == 0 { "${ask.path}.br" } else if c == 1 { "${ask.path}.gz" } else { ask.path.clone() }
+        got = look(mut f, ask)
+        coding = c
+        if got is .Other {
+            // A sibling that cannot be read must not hide the file itself.
+            match read_piece(mut f, ask) {
+                .Done => {}
+                .Gone => got = .Missing
+                .Busy => got = .Busy
+            }
+        }
+        if !(got is .Missing) { break }
+    }
+    if !known { if got is .Kept(at) { f.recent.insert(ask.path.clone(), Recent { turn: f.turn, codings: ask.codings, kept: at, coding }) } }
+    let k = known_of(f, got)
+    let from = std.num.min(ask.from, k.body.len())
+    File {
+        busy: got is .Busy
+        found: (got is .Kept(_) || got is .Other) && (ask.same.is_empty() || ask.same == k.etag)
+        len: k.len
+        from: ask.from
+        body: if got is .Kept(_) { k.body.view_range(from, std.num.min(from + std.num.min(PIECE, ask.most), k.body.len())) } else { k.body.view_of() }
+        path: k.path
+        coding: if coding == 0 { b"br" } else if coding == 1 { b"gzip" } else { b"" }
+        etag: k.etag
+        tag: ask.tag
+    }
+}

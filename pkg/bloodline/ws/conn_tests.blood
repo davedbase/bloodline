@@ -1,0 +1,67 @@
+namespace bloodline.ws
+
+priv struct Back {}
+impl Messages for Back {
+    fn boot(_b: bloodline.Boot) -> Back fails { bloodline.BootError } { Back {} }
+    fn wants(_m: Back, _path: [u8]) -> bool { true }
+    fn message(mut _m: Back, _slot: u64, opcode: u8, payload: [u8], mut tx: std.bytes.Bytes) { push_frame(mut tx, opcode, payload) }
+    fn closed(mut _m: Back, _slot: u64) {}
+}
+
+/// A client frame, masked.
+priv fn push_masked(mut to: std.bytes.Bytes, first: u8, payload: [u8]) {
+    let key: [u8; 4] = [7, 91, 200, 33]
+    to.push_byte(first)
+    if payload.len() < 126 { to.push_byte(0x80 | payload.len().to_u8()) } else {
+        to.push_byte(0xfe)
+        to.push_u16_be(payload.len().to_u16())
+    }
+    to.push_bytes(key)
+    for i in 0..payload.len() { to.push_byte(payload[i] ^ key[i & 3]) }
+}
+
+/// The server's bytes for `wire` arriving in two pieces, and whether it closed.
+priv fn talk(wire: [u8], cut: u64) -> (std.bytes.Bytes, bool) fails { bloodline.BootError } {
+    let w: WebSocket<Back> = WebSocket.boot(bloodline.Boot { worker: 0, seed: [0; 32], values: Map.new() })?
+    let out = bloodline.Out.new()
+    let used = w.received(0, wire[..cut], mut out)
+    if !out.close { let _ = w.received(0, wire[used..], mut out) }
+    (std.mem.replace(mut out.tx, std.bytes.Bytes.new()), out.close)
+}
+
+test "messages, fragments and pings split at any byte come back whole" {
+    let long = std.bytes.Bytes.new()
+    for i in 0..300 { long.push_byte((i & 0x7f).to_u8()) }
+    let wire = std.bytes.Bytes.new()
+    push_masked(mut wire, 0x82, long)
+    push_masked(mut wire, 0x01, b"he")
+    push_masked(mut wire, 0x89, b"p")
+    push_masked(mut wire, 0x80, b"llo")
+    let want = std.bytes.Bytes.new()
+    push_frame(mut want, 2, long)
+    push_frame(mut want, 10, b"p")
+    push_frame(mut want, 1, b"hello")
+    for cut in 0..=wire.len() {
+        let (got, closed) = talk(wire, cut)?
+        assert got.view_of().eq(want.view_of()) && !closed
+    }
+}
+
+priv fn close_code(first: u8, payload: [u8]) -> u64 fails { bloodline.BootError } {
+    let wire = std.bytes.Bytes.new()
+    push_masked(mut wire, first, payload)
+    let (got, closed) = talk(wire, wire.len())?
+    if !closed || got.len() < 4 { return 0 }
+    std.bytes.load_u16_be(got.view_of(), 2).to_u64()
+}
+
+test "broken frames close with the code RFC 6455 gives them" {
+    assert close_code(0x81, [0xff, 0xfe])? == 1007
+    assert close_code(0x80, b"x")? == 1002
+    assert close_code(0xc1, b"x")? == 1002
+    assert close_code(0x83, b"x")? == 1002
+    assert close_code(0x09, b"x")? == 1002
+    assert close_code(0x88, [0x03, 0xed])? == 1002 && close_code(0x88, [0x03, 0xe8])? == 1000
+    let (got, closed) = talk([0x81, 0x01, 0x41], 3)?
+    assert closed && std.bytes.load_u16_be(got.view_of(), 2) == 1002
+}

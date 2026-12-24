@@ -1,0 +1,103 @@
+/// A fuller service: one application over HTTP/1.1, HTTP/2 and TLS, with a middleware, a form, a
+/// JSON body, and WebSocket beside it.
+namespace notes
+
+@derive(std.Json)
+pub struct Note { pub id: u64, pub text: str }
+
+/// State is per worker, so this runs one. Keep what workers must share in a database.
+pub struct Notes { priv notes: Vec<Note> }
+
+priv fn list(mut s: Notes, _req: bloodline.web.Request, mut reply: bloodline.web.Reply) { reply.json(s.notes) }
+
+priv fn show(mut s: Notes, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    let id = bloodline.web.parse_int(req.path_param("id") ?? b"") ?? -1
+    for n in s.notes { if n.id.to_i64() == id { return reply.json(n) } }
+    reply.fail(404)
+}
+
+/// Takes `{"text": "..."}` or a form with a `text` field.
+priv fn add(mut s: Notes, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    let text = ""
+    if (req.header(b"content-type") ?? b"").starts_with(b"application/json") {
+        let doc = req.json() catch { std.json.Bad { .. } => return reply.fail(400) }
+        if doc.get_view("text") is .Some(v) { text = v.as_str() ?? "" }
+    } else if req.form("text") is .Some(v) {
+        text = v.to_str() ?? ""
+    }
+    if text.is_empty() { return reply.fail(422) }
+    let note = Note { id: s.notes.len() + 1, text }
+    reply.status = 201
+    reply.header("location", "/notes/${note.id}") ?? ()
+    reply.json(note)
+    s.notes.push(move note)
+}
+
+/// Runs before the handler, and has answered if the key is wrong.
+priv fn needs_key(mut _s: Notes, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    if !(req.header(b"x-api-key") ?? b"").eq(b"let-me-in") { reply.fail(401) }
+}
+
+impl bloodline.web.Site for Notes {
+    fn boot(_b: bloodline.Boot) -> Notes fails { bloodline.BootError } { Notes { notes: [] } }
+    fn call(mut s: Notes, run: fn(mut Notes, bloodline.web.Request, mut bloodline.web.Reply), req: bloodline.web.Request, mut reply: bloodline.web.Reply) { run(mut s, req, mut reply) }
+    fn routes() -> Vec<bloodline.web.Route<Notes>> {
+        [
+            bloodline.web.Route { method: "GET", pattern: "/notes", run: list }
+            bloodline.web.Route { method: "GET", pattern: "/notes/{id}", run: show }
+            bloodline.web.Route { method: "POST", pattern: "/notes", run: add, guards: [needs_key] }
+        ]
+    }
+}
+
+/// Adds headers to every answer, whichever route or guard gave it.
+pub struct Hardened {}
+impl bloodline.web.Middleware for Hardened {
+    fn boot(_b: bloodline.Boot) -> Hardened fails { bloodline.BootError } { Hardened {} }
+    fn before(mut _m: Hardened, _req: bloodline.web.Request, mut _reply: bloodline.web.Reply) -> bool { true }
+    fn after(mut _m: Hardened, _req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+        reply.header("x-content-type-options", b"nosniff") ?? ()
+        reply.header("strict-transport-security", b"max-age=31536000") ?? ()
+    }
+}
+
+/// A WebSocket that answers text in capitals.
+pub struct Shout {}
+impl bloodline.ws.Messages for Shout {
+    fn boot(_b: bloodline.Boot) -> Shout fails { bloodline.BootError } { Shout {} }
+    fn wants(_m: Shout, path: [u8]) -> bool { path.eq(b"/shout") }
+    fn message(mut _m: Shout, _slot: u64, opcode: u8, payload: [u8], mut tx: std.bytes.Bytes) {
+        let loud = std.bytes.Bytes.new()
+        for c in payload { loud.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+        bloodline.ws.push_frame(mut tx, opcode, loud)
+    }
+    fn closed(mut _m: Shout, _slot: u64) {}
+}
+
+/// HTTPS with HTTP/1.1 and WebSocket on 3443, and with HTTP/2 on 3444. `CERTS` names a directory
+/// with `server.crt` and `server.key`.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { std.tasks.PoolTasks } {
+        let certs = std.sys.Env.var("CERTS") ?? "."
+        let stop = std.sync.Atomic.new(false)
+        try {
+            let cfg = bloodline.ServeConfig {
+                listeners: [bloodline.Listen { port: 3443, tls: true }, bloodline.Listen { port: 3444, tls: true }]
+                cert_pem: std.sys.Fs.read_text("$certs/server.crt")?
+                key_pem: std.sys.Fs.read_text("$certs/server.key")?
+                values: Map.new()
+            }
+            bloodline.serve<bloodline.ByPort<
+                bloodline.h1.Http1<bloodline.web.With<Hardened, bloodline.web.Router<Notes>>, bloodline.ws.WebSocket<Shout>>,
+                bloodline.h2.Http2<bloodline.web.With<Hardened, bloodline.web.Router<Notes>>>,
+            >, bloodline.tls.Tls13>(1, cfg, stop)?
+            0
+        } catch { std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("notes: $kind $path")
+            1
+        }, std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("notes: the certificate or key is not text")
+            1
+        } }
+    }
+}

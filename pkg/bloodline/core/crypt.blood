@@ -1,0 +1,52 @@
+namespace bloodline
+
+/// What became of a connection's bytes on their way through TLS.
+@derive(Copy)
+pub struct Fed {
+    /// The handshake is complete.
+    pub ready: bool = false
+    /// The peer has said it will send no more.
+    pub ended: bool = false
+    /// The connection is broken; `tx` may still hold an alert.
+    pub failed: bool = false
+}
+
+pub struct Identity {
+    pub cert_pem: str
+    pub key_pem: str
+    /// The protocol names to offer, most wanted first.
+    pub alpn: Vec<str>
+}
+
+/// TLS without I/O. A worker has one value of it for all its connections, told apart by the number
+/// `open` returns.
+pub trait Crypt {
+    /// `ids` has a place for each listener, empty for one without TLS.
+    fn boot(ids: Vec<Option<Identity>>) -> Self fails { BootError }
+    /// Starts a connection to listener `port`. `seed` is random and used once.
+    fn open(mut c: Self, port: u64, seed: [u8; 32]) -> u64
+    /// Takes all of `rx`, appending what it says to `plain` and what must be answered to `tx`.
+    fn feed(mut c: Self, conn: u64, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Fed
+    /// Appends `plain` to `tx`, encrypted. False if the connection is broken.
+    fn seal(mut c: Self, conn: u64, plain: [u8], mut tx: std.bytes.Bytes) -> bool
+    /// Appends a close_notify.
+    fn shut(mut c: Self, conn: u64, mut tx: std.bytes.Bytes)
+    fn close(mut c: Self, conn: u64)
+    fn stop(move c: Self)
+}
+
+/// For programs that serve no TLS.
+pub struct NoTls {}
+
+impl Crypt for NoTls {
+    fn boot(ids: Vec<Option<Identity>>) -> NoTls fails { BootError } {
+        for id in ids { if id is .Some(_) { fail BootError { reason: "a listener wants TLS, and the program has none: see `bloodline.tls`" } } }
+        NoTls {}
+    }
+    fn open(mut _c: NoTls, _port: u64, _seed: [u8; 32]) -> u64 { 0 }
+    fn feed(mut _c: NoTls, _conn: u64, mut _rx: std.bytes.Bytes, mut _plain: std.bytes.Bytes, mut _tx: std.bytes.Bytes) -> Fed { Fed { failed: true } }
+    fn seal(mut _c: NoTls, _conn: u64, _plain: [u8], mut _tx: std.bytes.Bytes) -> bool { false }
+    fn shut(mut _c: NoTls, _conn: u64, mut _tx: std.bytes.Bytes) {}
+    fn close(mut _c: NoTls, _conn: u64) {}
+    fn stop(move _c: NoTls) {}
+}

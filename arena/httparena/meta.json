@@ -1,0 +1,37 @@
+{
+  "display_name": "bloodline",
+  "language": "Blood",
+  "type": "experimental",
+  "mode": "tuned",
+  "completeness": {
+    "routing": true,
+    "middleware": true,
+    "request": false,
+    "response": true
+  },
+  "engine": "bloodline",
+  "description": "Composable network services in Blood: protocols are state machines without I/O, driven by one epoll loop per core. Routing and middleware through bloodline.web, JSON through std.json, gzip as middleware, static files through the framework's own store, TLS 1.3 by Blood's own library. No C dependencies.",
+  "repo": "",
+  "enabled": true,
+  "tests": [
+    "baseline",
+    "limited-conn",
+    "async",
+    "latency-10k",
+    "latency-1m",
+    "connections-1m",
+    "json",
+    "json-comp",
+    "json-tls",
+    "8gbit",
+    "static-tls",
+    "baseline-h2",
+    "static-h2",
+    "baseline-h2c",
+    "json-h2c",
+    "echo-ws",
+    "echo-ws-pipeline",
+    "echo-ws-limited"
+  ],
+  "maintainers": []
+}

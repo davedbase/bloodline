@@ -1,0 +1,27 @@
+namespace bloodline
+
+priv struct Told { priv log: std.bytes.Bytes }
+impl Protocol for Told {
+    fn boot(_b: Boot) -> Told fails { BootError } { Told { log: std.bytes.Bytes.new() } }
+    fn alpn(_port: u64) -> Vec<str> { [] }
+    fn loaded(mut _t: Told, _slot: u64, _file: File, mut _out: Out) {}
+    fn opened(mut t: Told, _slot: u64, port: u64, mut _out: Out) { t.log.push_u64(port) }
+    fn received(mut t: Told, _slot: u64, rx: [u8], mut _out: Out) -> u64 {
+        t.log.push_bytes(rx)
+        rx.len()
+    }
+    fn woke(mut t: Told, _slot: u64, tag: u64, mut _out: Out) { t.log.push_u64(tag) }
+    fn closed(mut t: Told, _slot: u64) { t.log.push_byte('.') }
+    fn stop(move _t: Told) {}
+}
+
+test "each listener reaches its own protocol, numbered from its own zero" {
+    let m: ByPort<Told, ByPort<Told, Told>> = ByPort.boot(Boot { worker: 0, seed: [0; 32], values: Map.new() })?
+    let out = Out.new()
+    for port in 0..4 { m.opened(port, port, mut out) }
+    assert m.received(0, b"a", mut out) == 1 && m.received(1, b"b", mut out) == 1 && m.received(3, b"c", mut out) == 1
+    m.woke(1, 7, mut out)
+    m.closed(1)
+    m.opened(1, 0, mut out)
+    assert m.a.log.view_of().eq(b"0a0") && m.b.a.log.view_of().eq(b"0b7.") && m.b.b.log.view_of().eq(b"01c")
+}

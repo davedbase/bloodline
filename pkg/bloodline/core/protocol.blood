@@ -1,0 +1,73 @@
+namespace bloodline
+
+/// How much one connection may write, or read of a file, before others get a turn. A protocol stops
+/// consuming once `out.tx` holds this much; the driver offers it the rest when that has been sent.
+pub const TURN_MAX: u64 = 262144
+
+@derive(Copy)
+pub struct Wake { pub ms: u64, pub tag: u64 }
+
+/// What a protocol wants done after a turn. The driver owns one `Out` per worker and lends it to
+/// each connection in turn, so `tx` is empty at entry unless an earlier protocol in the same turn
+/// wrote to it.
+pub struct Out {
+    /// Bytes to send, appended in order.
+    pub tx: std.bytes.Bytes
+    /// Close once `tx` has been sent.
+    pub close: bool = false
+    /// Timers to start. Each calls `woke` once with its `tag`; closing the connection cancels them.
+    pub wakes: Vec<Wake> = []
+    /// Offer no more input until the next `woke`: later bytes wait, so answers stay in order.
+    pub hold: bool = false
+    /// With `close`: the peer may still be sending, so end our side first and give it a moment to
+    /// read the answer. Closing at once would reset the connection and could lose it.
+    pub linger: bool = false
+    /// A file to read. The driver answers with `loaded` at once, before any other call.
+    pub file: Option<FileAsk> = .None
+    /// `Date: ...` and its CRLF for this second. The driver keeps it fresh.
+    pub date: [u8; 37] = [0; 37]
+}
+
+pub fn Out.new() -> Out {
+    let date: [u8; 37] = [0; 37]
+    let epoch: [u8] = b"Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"
+    for i in 0..37 { date[i] = epoch[i] }
+    Out { tx: std.bytes.Bytes.with_capacity(65536), date }
+}
+
+/// What a worker starts from.
+pub struct Boot {
+    pub worker: u64
+    /// Fresh secret randomness, different for every worker and run.
+    pub seed: [u8; 32]
+    /// What the program passed in `ServeConfig.values`: settings, and data it read at start.
+    pub values: Map<str, str>
+}
+
+pub struct BootError { pub reason: str }
+
+/// One network protocol, without I/O. A worker owns one value of the protocol for all its
+/// connections; `slot` names the connection, is small and dense, and is reused after `closed`.
+/// Nothing here can reach a socket, clock or thread, so any driver, runtime or test can run it, and
+/// protocols nest: `ByPort<A, B>` is a protocol too. The driver encrypts, so none of them sees TLS.
+pub trait Protocol {
+    /// A fresh instance for one worker. Workers share nothing.
+    fn boot(b: Boot) -> Self fails { BootError }
+    /// The names TLS offers on the `port`th listener, most wanted first.
+    fn alpn(port: u64) -> Vec<str>
+    /// A connection opened on `slot`, from the `port`th listener.
+    fn opened(mut p: Self, slot: u64, port: u64, mut out: Out)
+    /// `rx` is every byte received and not yet consumed. Returns how many were used; the rest are
+    /// offered again, in front of whatever arrives next. Return as soon as `out.file` is set or
+    /// `out.tx` holds `TURN_MAX`: the rest is offered again afterwards, even if nothing is left.
+    fn received(mut p: Self, slot: u64, rx: [u8], mut out: Out) -> u64
+    /// The file asked for through `Out.file`, or its next piece. Must not ask for another: `received`
+    /// follows, and can.
+    fn loaded(mut p: Self, slot: u64, file: File, mut out: Out)
+    /// A timer asked for through `Out.wakes` is due.
+    fn woke(mut p: Self, slot: u64, tag: u64, mut out: Out)
+    /// The connection is gone. Drop what `slot` held.
+    fn closed(mut p: Self, slot: u64)
+    /// The worker is stopping, with every connection closed. Wipe any secrets.
+    fn stop(move p: Self)
+}

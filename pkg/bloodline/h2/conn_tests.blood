@@ -1,0 +1,110 @@
+namespace bloodline.h2
+
+priv struct Late2 {}
+impl bloodline.web.App for Late2 {
+    fn boot(_b: bloodline.Boot) -> Late2 fails { bloodline.BootError } { Late2 {} }
+    fn handle(mut _s: Late2, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+        if req.path.eq(b"/late") { reply.delay_ms = 5 }
+        if req.path.eq(b"/bad") { reply.content_type = "a\nb" }
+        reply.body.push_bytes(req.path)
+        reply.body.push_byte('|')
+        reply.body.push_bytes(req.query)
+        reply.body.push_byte('|')
+        reply.body.push_bytes(req.body)
+    }
+}
+
+priv fn ask(mut c: http.H2Conn, path: str, body: str, mut to: std.bytes.Bytes) -> u32 fails { http.H2Error } {
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(b":method", if body.is_empty() { "GET" } else { "POST" }),
+        http.H2Field.new(b":scheme", b"http"),
+        http.H2Field.new(b":path", path),
+        http.H2Field.new(b":authority", b"x"),
+    ]
+    let content = std.bytes.Bytes.new()
+    content.push_str(body)
+    c.request(http.H2Message { headers, body: content.into_vec() }, mut to)?
+}
+
+/// The answers in `rx`, as `stream=body` lines in arrival order.
+priv fn answers(mut c: http.H2Conn, rx: [u8], mut to: std.bytes.Bytes) -> str fails { http.H2Error } {
+    let at: u64 = 0
+    let seen = std.bytes.Bytes.new()
+    loop {
+        match c.receive(rx, mut at, mut to)? {
+            .Some(.Message { stream, message }) => {
+                // The pre-encoded head must decode to exactly these.
+                let names = std.bytes.Bytes.new()
+                for f in message.headers {
+                    names.push_bytes(f.name.view_of())
+                    names.push_byte(' ')
+                }
+                assert names.view_of().eq(b":status content-type content-length date ")
+                assert message.headers[1].value.view_of().eq(b"text/plain")
+                seen.push_u64(stream.to_u64())
+                seen.push_byte('=')
+                seen.push_bytes(message.body)
+                seen.push_byte(';')
+            }
+            .Some(.Reset { stream, .. }) => {
+                seen.push_u64(stream.to_u64())
+                seen.push_bytes(b" reset;")
+            }
+            .Some(_) => {}
+            .None => if at >= rx.len() { break }
+        }
+    }
+    seen.to_str() ?? ""
+}
+
+test "streams are answered whole, and a delayed one does not hold up the rest" {
+    let h: Http2<Late2> = Http2.boot(bloodline.Boot { worker: 0, seed: [0; 32], values: Map.new() })?
+    let out = bloodline.Out.new()
+    h.opened(0, 0, mut out)
+    let wire = std.bytes.Bytes.new()
+    let c = http.H2Conn.open(.Client, http.H2Config {}, mut wire)
+    let _ = ask(mut c, "/late", "", mut wire)?
+    let _ = ask(mut c, "/b?q=1", "hi", mut wire)?
+    // Every split of the bytes, as TCP may deliver them, one byte at a time.
+    for i in 0..wire.len() { assert h.received(0, wire.view_range(i, i + 1), mut out) == 1 }
+    assert !out.hold && out.wakes.len() == 1 && out.wakes[0].ms == 5
+    let back = std.bytes.Bytes.new()
+    assert answers(mut c, out.tx, mut back)? == "3=/b|q=1|hi;"
+    out.tx.clear()
+    h.woke(0, out.wakes[0].tag, mut out)
+    assert answers(mut c, out.tx, mut back)? == "1=/late||;"
+    // A timer for a stream that is gone does nothing.
+    out.tx.clear()
+    h.woke(0, 1, mut out)
+    assert out.tx.len() == 0 && !out.close
+}
+
+test "an answer that cannot be sent resets its stream" {
+    let h: Http2<Late2> = Http2.boot(bloodline.Boot { worker: 0, seed: [0; 32], values: Map.new() })?
+    let out = bloodline.Out.new()
+    h.opened(0, 0, mut out)
+    let wire = std.bytes.Bytes.new()
+    let c = http.H2Conn.open(.Client, http.H2Config {}, mut wire)
+    let _ = ask(mut c, "/bad", "", mut wire)?
+    let _ = ask(mut c, "/x", "", mut wire)?
+    let _ = h.received(0, wire, mut out)
+    let back = std.bytes.Bytes.new()
+    assert answers(mut c, out.tx, mut back)? == "1 reset;3=/x||;" && !out.close
+}
+
+test "a reused slot starts clean" {
+    let h: Http2<Late2> = Http2.boot(bloodline.Boot { worker: 0, seed: [0; 32], values: Map.new() })?
+    for _ in 0..3 {
+        let out = bloodline.Out.new()
+        h.opened(4, 0, mut out)
+        let wire = std.bytes.Bytes.new()
+        let c = http.H2Conn.open(.Client, http.H2Config {}, mut wire)
+        let _ = ask(mut c, "/late", "", mut wire)?
+        let _ = ask(mut c, "/x", "", mut wire)?
+        let _ = h.received(4, wire, mut out)
+        let back = std.bytes.Bytes.new()
+        assert answers(mut c, out.tx, mut back)? == "3=/x||;"
+        h.closed(4)
+    }
+    assert h.conns.len() == 1
+}

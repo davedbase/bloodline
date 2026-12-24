@@ -1,0 +1,380 @@
+namespace bloodline.h2
+
+/// An answer that waits, for its timer or for room to send it.
+priv struct Late { priv stream: u32, priv head_only: bool, priv reply: bloodline.web.Reply }
+
+/// A file partly sent; `ask` is for its next piece, wanted once the peer has given credit for some of it.
+/// So nothing of a file is queued, and one the peer does not read costs next to nothing.
+priv struct Sending { priv stream: u32, priv ask: bloodline.FileAsk }
+
+/// Marks the tag of a file whose answer has begun, next to the stream id.
+priv const BEGUN: u64 = 1 << 32
+/// The most the answers set aside may hold, less the last one. Requests beyond are refused unanswered,
+/// which tells the client that it may send them again.
+priv const ASIDE_MAX: u64 = bloodline.h1.BODY_MAX
+/// A client may report every frame it has read, twice, in one go: this only has to end a flood.
+priv const IDLE_FRAMES_MAX: u64 = 100_000
+
+/// HTTP/2 serving the same `App` as HTTP/1.1, over Blood's sans-I/O `http.H2Conn`.
+pub struct Http2<A> {
+    pub app: A
+    priv reply: bloodline.web.Reply
+    priv head: std.bytes.Bytes
+    /// Dense, so a connection is worked on where it lies; `at` maps a slot to its place.
+    priv conns: Vec<http.H2Conn>
+    /// Answers held back by `Reply.delay_ms`, by place.
+    priv late: Vec<Vec<Late>>
+    /// Answers with no room to send them yet, oldest first, by place.
+    priv waiting: Vec<Vec<Late>>
+    priv sending: Vec<Vec<Sending>>
+    priv free: Vec<u32>
+    priv at: Vec<u32>
+    /// About the request being answered.
+    priv file_head_only: bool = false
+}
+
+/// Has the application answer one complete request, into `reply`. Returns whether it was a HEAD.
+priv fn answer<A: bloodline.web.App>(mut app: A, mut reply: bloodline.web.Reply, mut head: std.bytes.Bytes, msg: http.H2Message) -> bool {
+    let method_at: u64 = 0
+    let path_at: u64 = 0
+    let host_at = std.u64.MAX
+    let cookies: u64 = 0
+    head.clear()
+    for i in 0..msg.headers.len() {
+        let f = msg.headers.get_view(i) ?? break
+        let name = f.name.view_of()
+        if name.eq(b":method") { method_at = i }
+        else if name.eq(b":path") { path_at = i }
+        else if name.eq(b":authority") {
+            host_at = i
+            push_line(mut head, b"host", f.value)
+        }
+        else if name.eq(b"cookie") { cookies += 1 }
+        else if name.eq(b"host") { if host_at == std.u64.MAX { push_line(mut head, name, f.value) } }
+        else if name.len() > 0 && name[0] != ':' { push_line(mut head, name, f.value) }
+    }
+    if cookies > 0 {
+        // HTTP/2 lets a client split them; RFC 9113 has them joined before an application looks.
+        head.push_bytes(b"cookie: ")
+        for i in 0..msg.headers.len() {
+            let f = msg.headers.get_view(i) ?? break
+            if !f.name.view_of().eq(b"cookie") { continue }
+            head.push_bytes(f.value)
+            cookies -= 1
+            head.push_bytes(if cookies > 0 { b"; " } else { b"\r\n" })
+        }
+    }
+    // `H2Conn` delivers no request without both pseudo-fields.
+    let method = msg.headers[method_at].value.view_of()
+    let target = msg.headers[path_at].value.view_of()
+    let q = target.find_byte(0, target.len(), '?')
+    let req = bloodline.web.Request {
+        method
+        path: target[0..q]
+        query: target[std.num.min(q + 1, target.len())..]
+        head
+        body: msg.body
+        names: []
+        caught: bloodline.web.Caught.none()
+    }
+    reply.clear()
+    app.handle(req, mut reply)
+    method.eq(b"HEAD")
+}
+
+priv fn push_line(mut head: std.bytes.Bytes, name: [u8], value: [u8]) {
+    head.push_bytes(name)
+    head.push_bytes(b": ")
+    head.push_bytes(value)
+    head.push_bytes(b"\r\n")
+}
+
+/// Whether `reply` can go out now without queueing more than the connection should hold.
+priv fn has_room(c: http.H2Conn, head_only: bool, reply: bloodline.web.Reply) -> bool {
+    if head_only { return true }
+    if reply.has_file() { return c.can_respond_body(bloodline.PIECE) }
+    // One that never fits is refused by `respond`, rather than waiting for ever.
+    reply.body.len() > bloodline.h1.BODY_MAX || c.can_respond_body(reply.body.len())
+}
+
+/// Whether the answers set aside hold too much for another.
+priv fn is_full(late: Vec<Late>, waiting: Vec<Late>) -> bool {
+    let held: u64 = 0
+    for l in late { held += l.reply.body.len() }
+    for l in waiting { held += l.reply.body.len() }
+    held > ASIDE_MAX
+}
+
+priv fn first_fit(c: http.H2Conn, waiting: Vec<Late>) -> Option<u64> {
+    for k in 0..waiting.len() { if has_room(c, waiting[k].head_only, waiting[k].reply) { return .Some(k) } }
+    .None
+}
+
+/// How much of a file `stream` can be sent now.
+priv fn portion(c: http.H2Conn, stream: u32) -> u64 {
+    std.num.min(std.num.max(c.send_credit(stream), 0).to_u64(), bloodline.PIECE)
+}
+
+/// Sends the answer in `h.reply`, asks for its file, or sets it aside.
+priv fn offer<A: bloodline.web.App>(mut h: Http2<A>, i: u64, stream: u32, head_only: bool, mut out: bloodline.Out) {
+    let delay = h.reply.delay_ms
+    if delay > 0 || !has_room(h.conns[i], head_only, h.reply) {
+        h.reply.delay_ms = 0
+        let l = Late { stream, head_only, reply: std.mem.replace(mut h.reply, bloodline.web.Reply.new()) }
+        if delay == 0 {
+            h.waiting[i].push(move l)
+            return
+        }
+        // Other streams go on meanwhile. The stream id tells the timers apart.
+        out.wakes.push(bloodline.Wake { ms: delay, tag: stream.to_u64() })
+        h.late[i].push(move l)
+        return
+    }
+    if h.reply.take_file() is .Some(ask) {
+        ask.tag = stream.to_u64()
+        h.file_head_only = head_only
+        out.file = .Some(ask)
+        return
+    }
+    let sent: Result<(), http.H2Error> = try respond(mut h.conns[i], stream, h.reply, h.reply.body, h.reply.body.len(), head_only, out.date, mut h.head, mut out.tx)
+    if sent is .Err(e) { if e.stream == 0 { out.close = true } }
+}
+
+/// Sends an answer. One that cannot go out, as when its content type is no legal field value, resets
+/// the stream, so the peer is never left waiting.
+priv fn respond(mut c: http.H2Conn, stream: u32, reply: bloodline.web.Reply, body: [u8], len: u64, head_only: bool, date: [u8], mut block: std.bytes.Bytes, mut tx: std.bytes.Bytes) fails { http.H2Error } {
+    if (try push_answer(mut c, stream, reply, body, len, head_only, date, mut block, mut tx)) is .Err(e) {
+        if e.stream == 0 { fail e }
+        c.reset(stream, .Internal, mut tx)
+    }
+}
+
+/// Whether `v` is a legal field value whose length fits one HPACK byte.
+priv fn plain_value(v: [u8]) -> bool {
+    if v.len() == 0 || v.len() > 126 || v[0] == ' ' || v[v.len() - 1] == ' ' { return false }
+    for c in v { if c < ' ' || c >= 127 { return false } }
+    true
+}
+
+/// Appends the lines `reply.header` added as HPACK literals, adding to the counts `H2Conn` checks.
+/// False when one is too long for this short form.
+priv fn push_literals(lines: [u8], mut block: std.bytes.Bytes, mut listed: u64, mut count: u64) -> bool {
+    let at: u64 = 0
+    while at < lines.len() {
+        let colon = lines.find_byte(at, lines.len(), ':')
+        let end = lines.find_byte(colon, lines.len(), '\r')
+        let name = lines[at..colon]
+        let value = lines[colon + 2..end]
+        if name.len() > 126 || value.len() > 126 { return false }
+        block.push_byte(0)
+        block.push_byte(name.len().to_u8())
+        block.push_bytes(name)
+        block.push_byte(value.len().to_u8())
+        block.push_bytes(value)
+        listed += 32 + name.len() + value.len()
+        count += 1
+        at = end + 2
+    }
+    true
+}
+
+priv fn push_answer(mut c: http.H2Conn, stream: u32, reply: bloodline.web.Reply, body: [u8], len: u64, head_only: bool, date: [u8], mut block: std.bytes.Bytes, mut tx: std.bytes.Bytes) fails { http.H2Error } {
+    // `len` is more than `body` for a HEAD, and for a file that follows in pieces.
+    let partial = body.len() < len && !head_only
+    if !partial && reply.status == 200 && plain_value(reply.content_type) {
+        // The same block the general path makes, without building fields: `:status: 200` whole from
+        // HPACK's static table, then two literals whose names (31 and 28) are.
+        block.clear()
+        block.push_bytes([0x88, 0x0f, 0x10, reply.content_type.len().to_u8()])
+        block.push_str(reply.content_type)
+        block.push_bytes([0x0f, 0x0d, 0])
+        let digits_at = block.len()
+        block.push_u64(len)
+        let digits = block.len() - digits_at
+        block.set(digits_at - 1, digits.to_u8())
+        // RFC 9113 counts 32 bytes of overhead per field.
+        let listed = 42 + 44 + reply.content_type.len() + 46 + digits
+        let count: u64 = 3
+        if push_literals(reply.header_lines(), mut block, mut listed, mut count) {
+            c.respond_preencoded_200(stream, block, listed, count, date[6..35], body, false, mut tx)?
+            return
+        }
+    }
+    let status = std.bytes.Bytes.new()
+    status.push_u64(reply.status.to_u64())
+    // `Date: ` and the CRLF belong to HTTP/1.1.
+    let fields: Vec<http.H2Field> = [http.H2Field.new(b":status", status), http.H2Field.new(b"date", date[6..35])]
+    let bodiless = bloodline.web.is_bodiless(reply.status)
+    if !bodiless {
+        let digits = std.bytes.Bytes.new()
+        digits.push_u64(len)
+        fields.push(http.H2Field.new(b"content-type", reply.content_type))
+        fields.push(http.H2Field.new(b"content-length", digits))
+    }
+    let lines = reply.header_lines()
+    let at: u64 = 0
+    while at < lines.len() {
+        let colon = lines.find_byte(at, lines.len(), ':')
+        let end = lines.find_byte(colon, lines.len(), '\r')
+        fields.push(http.H2Field.new(lines[at..colon], lines[colon + 2..end]))
+        at = end + 2
+    }
+    let empty = len == 0 || head_only || bodiless
+    c.respond_head(stream, fields, empty, mut tx)?
+    if !empty && !partial { c.respond_data(stream, body, true, mut tx)? }
+}
+
+/// Forgets a stream the peer has reset.
+priv fn forget<A: bloodline.web.App>(mut h: Http2<A>, i: u64, stream: u32) {
+    let _ = take_late(mut h.late[i], stream)
+    h.waiting[i].retain { l => l.stream != stream }
+    h.sending[i].retain { s => s.stream != stream }
+}
+
+priv fn take_late(mut late: Vec<Late>, stream: u32) -> Option<Late> {
+    for i in 0..late.len() {
+        if late[i].stream == stream { return (try late.swap_remove(i)).ok() }
+    }
+    .None
+}
+
+impl<A: bloodline.web.App> bloodline.Protocol for Http2<A> {
+    fn boot(b: bloodline.Boot) -> Http2<A> fails { bloodline.BootError } {
+        Http2<A> { app: A.boot(b)?, reply: bloodline.web.Reply.new(), head: std.bytes.Bytes.new(), conns: [], late: [], waiting: [], sending: [], free: [], at: [] }
+    }
+
+    fn alpn(_port: u64) -> Vec<str> { ["h2"] }
+
+    fn opened(mut h: Http2<A>, slot: u64, _port: u64, mut out: bloodline.Out) {
+        while h.at.len() <= slot { h.at.push(0) }
+        let cfg = http.H2Config { max_idle_frames: IDLE_FRAMES_MAX, connection_window: 1_048_576, max_body: bloodline.h1.BODY_MAX, max_buffered: bloodline.h1.BODY_MAX, max_send_body: bloodline.h1.BODY_MAX, max_send_buffered: bloodline.h1.BODY_MAX }
+        let conn = http.H2Conn.open(.Server, cfg, mut out.tx)
+        match (try h.free.pop()) {
+            .Ok(i) => {
+                h.conns[i.to_u64()] = move conn
+                h.at[slot] = i
+            }
+            .Err(_) => {
+                h.at[slot] = h.conns.len().to_u32()
+                h.conns.push(move conn)
+                h.late.push([])
+                h.waiting.push([])
+                h.sending.push([])
+            }
+        }
+    }
+
+    fn received(mut h: Http2<A>, slot: u64, rx: [u8], mut out: bloodline.Out) -> u64 {
+        let i = h.at[slot].to_u64()
+        let at: u64 = 0
+        let failed = false
+        loop {
+            if out.tx.len() >= bloodline.TURN_MAX { return at }
+            let step: Result<bool, http.H2Error> = try {
+                match h.conns[i].receive(rx, mut at, mut out.tx)? {
+                    .Some(.Message { stream, message }) => {
+                        if is_full(h.late[i], h.waiting[i]) {
+                            h.conns[i].reset(stream, .RefusedStream, mut out.tx)
+                            continue
+                        }
+                        let head_only = answer(mut h.app, mut h.reply, mut h.head, message)
+                        offer(mut h, i, stream, head_only, mut out)
+                        true
+                    }
+                    .Some(.Reset { stream, .. }) => {
+                        forget(mut h, i, stream)
+                        true
+                    }
+                    .Some(_) => true
+                    .None => at < rx.len()
+                }
+            }
+            if out.file is .Some(_) { return at }
+            if out.close { return rx.len() }
+            match step {
+                .Ok(more) => if !more { break }
+                // A stream error has queued its RST_STREAM; the connection carries on.
+                .Err(e) => {
+                    if e.stream == 0 {
+                        out.close = true
+                        out.linger = true
+                        return rx.len()
+                    }
+                    forget(mut h, i, e.stream)
+                }
+            }
+        }
+        // The peer may have made room for what was set aside.
+        while h.waiting[i].len() > 0 && out.tx.len() < bloodline.TURN_MAX {
+            // Streams are independent: one too large for now does not hold up the rest.
+            let k = first_fit(h.conns[i], h.waiting[i]) ?? break
+            let Late { stream, head_only, reply } = (try h.waiting[i].remove(k)).ok() ?? break
+            h.reply = reply
+            offer(mut h, i, stream, head_only, mut out)
+            if out.file is .Some(_) || out.close { return rx.len() }
+        }
+        for k in 0..h.sending[i].len() {
+            let most = portion(h.conns[i], h.sending[i][k].stream)
+            if most == 0 { continue }
+            let next = (try h.sending[i].remove(k)).ok() ?? break
+            next.ask.most = most
+            out.file = .Some(next.ask)
+            break
+        }
+        rx.len()
+    }
+
+    fn loaded(mut h: Http2<A>, slot: u64, file: bloodline.File, mut out: bloodline.Out) {
+        let i = h.at[slot].to_u64()
+        let stream = (file.tag & (BEGUN - 1)).to_u32()
+        let sent: Result<(), http.H2Error> = try {
+            let whole = file.body.len() >= file.len
+            if file.tag < BEGUN {
+                if !h.reply.with_file(file) {
+                    respond(mut h.conns[i], stream, h.reply, h.reply.body, h.reply.body.len(), h.file_head_only, out.date, mut h.head, mut out.tx)?
+                    return
+                }
+                respond(mut h.conns[i], stream, h.reply, file.body[..if whole { file.body.len() } else { 0 }], file.len, h.file_head_only, out.date, mut h.head, mut out.tx)?
+                if whole || h.file_head_only { return }
+            } else if !file.found {
+                // The file changed under an answer half sent.
+                h.conns[i].reset(stream, .Internal, mut out.tx)
+                return
+            }
+            // The window is known only now that the answer has begun.
+            let piece = file.body[..std.num.min(file.body.len(), portion(h.conns[i], stream))]
+            let next = file.from + piece.len()
+            if piece.len() > 0 { h.conns[i].respond_data(stream, piece, next >= file.len, mut out.tx)? }
+            if next < file.len {
+                let ask = bloodline.FileAsk { path: std.bytes.to_str(file.path) ?? "", from: next, same: std.bytes.to_str(file.etag) ?? "", tag: BEGUN | file.tag }
+                // At the back of the queue, so files take turns.
+                h.sending[i].push(Sending { stream, ask })
+            }
+        }
+        if sent is .Err(e) {
+            if e.stream == 0 { out.close = true } else { h.conns[i].reset(stream, .Internal, mut out.tx) }
+        }
+    }
+
+    fn woke(mut h: Http2<A>, slot: u64, tag: u64, mut out: bloodline.Out) {
+        let i = h.at[slot].to_u64()
+        // The peer may have reset the stream since.
+        let .Some(l) = take_late(mut h.late[i], tag.to_u32()) else { return }
+        let Late { stream, head_only, reply } = l
+        h.reply = reply
+        offer(mut h, i, stream, head_only, mut out)
+    }
+
+    fn closed(mut h: Http2<A>, slot: u64) {
+        let i = h.at[slot]
+        let none = std.bytes.Bytes.new()
+        // Lets go of the old connection's buffers now rather than at reuse.
+        h.conns[i.to_u64()] = http.H2Conn.open(.Server, http.H2Config {}, mut none)
+        h.late[i.to_u64()] = []
+        h.waiting[i.to_u64()] = []
+        h.sending[i.to_u64()] = []
+        h.free.push(i)
+    }
+
+    fn stop(move _h: Http2<A>) {}
+}

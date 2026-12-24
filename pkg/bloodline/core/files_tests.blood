@@ -1,0 +1,77 @@
+namespace bloodline
+
+priv fn read(mut f: Files, path: str, codings: u8) -> str needs { std.sys.Fs } {
+    let ask = FileAsk { path: path.clone(), codings }
+    f.next_turn()
+    let got = f.load(ask)
+    let out = "missing"
+    if got.found {
+        out = std.bytes.to_str(got.coding) ?? "?"
+        out.push(":")
+        out.push(std.bytes.to_str(got.body) ?? "?")
+    }
+    out
+}
+
+test "a file is served as it is on disk at each request" {
+    provide { std.sys.MemFs } {
+        let f = Files.new(1000)
+        assert read(mut f, "/a", 0) == "missing"
+        std.sys.write_text("/a", "one")?
+        assert read(mut f, "/a", GZIP | BROTLI) == ":one"
+        std.sys.write_text("/a", "longer")?
+        assert read(mut f, "/a", 0) == ":longer"
+        std.sys.write_text("/a.gz", "G")?
+        std.sys.write_text("/a.br", "B")?
+        assert read(mut f, "/a", GZIP | BROTLI) == "br:B"
+        assert read(mut f, "/a", GZIP) == "gzip:G"
+        assert read(mut f, "/a", 0) == ":longer"
+    }
+}
+
+test "the store stays within its bound" {
+    provide { std.sys.MemFs } {
+        let f = Files.new(100)
+        for i in 0..50 {
+            std.sys.write_text("/f$i", "0123456789")?
+            assert read(mut f, "/f$i", 0) == ":0123456789"
+            assert f.held <= 100
+        }
+        std.sys.write_text("/big", "x".repeat(60))?
+        assert read(mut f, "/big", 0).len() == 61
+        assert f.held <= 100
+    }
+}
+
+test "a large file comes in pieces of one version" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/big", "ab".repeat(1_000_000))?
+        let f = Files.new(1_000_000_000)
+        let first = FileAsk { path: "/big" }
+        let same = ""
+        let got: u64 = 0
+        while got < 2_000_000 {
+            let p = f.load(FileAsk { path: "/big", from: got, same: same.clone() })
+            assert p.found && p.len == 2_000_000 && p.body.len() > 0 && p.body.len() <= PIECE
+            assert p.body[0] == 'a'
+            same = std.bytes.to_str(p.etag)?
+            got += p.body.len()
+        }
+        assert f.held == 0
+        std.sys.write_text("/big", "cd".repeat(900_000))?
+        f.next_turn()
+        assert !f.load(FileAsk { path: "/big", from: 262144, same }).found
+        assert f.load(first).found
+    }
+}
+
+test "a client that has the file, or wants only its head, gets no contents" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a", "text")?
+        let f = Files.new(1000)
+        let etag = std.bytes.to_str(f.load(FileAsk { path: "/a", head_only: true }).etag)?
+        assert f.held == 0
+        let again = f.load(FileAsk { path: "/a", unless: etag })
+        assert again.found && again.len == 4 && again.body.len() == 0
+    }
+}

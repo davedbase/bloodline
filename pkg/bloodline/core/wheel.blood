@@ -1,0 +1,66 @@
+namespace bloodline
+
+priv const WHEEL_SLOTS: u64 = 1024
+priv const WHEEL_MASK: u64 = 1023
+
+@derive(Copy)
+pub struct Timer { pub slot: u32, pub gen: u32, pub due_ms: u64, pub tag: u64 = 0 }
+
+/// Timers in one-millisecond buckets: O(1) to add, and a turn looks only at the milliseconds that
+/// have passed. A timer further out than the wheel goes round again.
+pub struct Wheel {
+    priv buckets: Vec<Vec<Timer>>
+    priv at_ms: u64
+    priv count: u64 = 0
+}
+
+pub fn Wheel.new(now_ms: u64) -> Wheel {
+    let buckets: Vec<Vec<Timer>> = Vec.with_capacity(WHEEL_SLOTS)
+    for _ in 0..WHEEL_SLOTS { buckets.push([]) }
+    Wheel { buckets, at_ms: now_ms }
+}
+
+/// Adds `t`, never earlier than the next tick.
+pub fn Wheel.add(mut w: Wheel, t: Timer) {
+    let due = if t.due_ms <= w.at_ms { w.at_ms + 1 } else { t.due_ms }
+    w.buckets[due & WHEEL_MASK].push(Timer { due_ms: due, ..t })
+    w.count += 1
+}
+
+/// Moves every timer due by `now_ms` into `fired`.
+pub fn Wheel.advance(mut w: Wheel, now_ms: u64, mut fired: Vec<Timer>) {
+    if now_ms <= w.at_ms { return }
+    if w.count == 0 {
+        w.at_ms = now_ms
+        return
+    }
+    let span = std.num.min(now_ms - w.at_ms, WHEEL_SLOTS)
+    let first = w.at_ms + 1
+    for i in 0..span {
+        let b = (first + i) & WHEEL_MASK
+        let n = w.buckets[b].len()
+        if n == 0 { continue }
+        let kept: u64 = 0
+        for k in 0..n {
+            let t = w.buckets[b][k]
+            if t.due_ms <= now_ms {
+                fired.push(t)
+            } else {
+                w.buckets[b][kept] = t
+                kept += 1
+            }
+        }
+        w.buckets[b].truncate(kept)
+        w.count -= n - kept
+    }
+    w.at_ms = now_ms
+}
+
+/// Milliseconds from the last `advance` to the next occupied bucket.
+pub fn Wheel.next_in(w: Wheel) -> Option<u64> {
+    if w.count == 0 { return .None }
+    for i in 1..=WHEEL_SLOTS {
+        if w.buckets[(w.at_ms + i) & WHEEL_MASK].len() > 0 { return .Some(i) }
+    }
+    .None
+}

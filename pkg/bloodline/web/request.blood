@@ -1,0 +1,142 @@
+namespace bloodline.web
+
+/// One request, borrowed from the receive buffer. Every protocol that carries HTTP builds this, so
+/// an `App` is written once.
+@derive(Copy)
+pub struct Request {
+    pub method: [u8]
+    /// The path, without the query.
+    pub path: [u8]
+    /// The query, without `?`.
+    pub query: [u8]
+    /// The header lines, each ending in CRLF.
+    pub head: [u8]
+    /// The whole body, already de-chunked.
+    pub body: [u8]
+    /// The names of the route's `{name}` segments and what they matched, set by `Router`.
+    pub names: [str]
+    pub caught: Caught
+}
+
+/// Up to four spans of a path.
+@derive(Copy)
+pub struct Caught { priv from: [u32; 4] = [0; 4], priv to: [u32; 4] = [0; 4] }
+
+@inline
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c | 0x20 } else { c } }
+
+/// Whether `a` is `b` ignoring ASCII case; `b` is written in lower case.
+pub fn same_name(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower(a[i]) != b[i] { return false } }
+    true
+}
+
+pub fn trim(v: [u8]) -> [u8] from { v } {
+    let a: u64 = 0
+    let b = v.len()
+    while a < b && (v[a] == ' ' || v[a] == '\t') { a += 1 }
+    while b > a && (v[b - 1] == ' ' || v[b - 1] == '\t') { b -= 1 }
+    v[a..b]
+}
+
+/// The first header called `name` (lower case).
+pub fn Request.header(r: Request, name: [u8]) -> Option<[u8]> from { r } {
+    let at: u64 = 0
+    while at < r.head.len() {
+        let end = r.head.find_byte(at, r.head.len(), '\n')
+        let colon = r.head.find_byte(at, end, ':')
+        if colon < end && same_name(r.head[at..colon], name) {
+            let stop = if end > at && r.head[end - 1] == '\r' { end - 1 } else { end }
+            return .Some(trim(r.head[colon + 1..stop]))
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// The raw value of query parameter `name`.
+pub fn Request.query_param(r: Request, name: [u8]) -> Option<[u8]> from { r } {
+    let at: u64 = 0
+    while at < r.query.len() {
+        let end = r.query.find_byte(at, r.query.len(), '&')
+        let eq = r.query.find_byte(at, end, '=')
+        if eq < end && r.query[at..eq].eq(name) { return .Some(r.query[eq + 1..end]) }
+        at = end + 1
+    }
+    .None
+}
+
+pub fn Caught.none() -> Caught { Caught {} }
+
+/// The raw text the route's `{name}` matched.
+pub fn Request.path_param(r: Request, name: str) -> Option<[u8]> from { r } {
+    for i in 0..r.names.len() {
+        if r.names[i] == name { return .Some(r.path[r.caught.from[i].to_u64()..r.caught.to[i].to_u64()]) }
+    }
+    .None
+}
+
+/// The body as a JSON document that owns its text.
+pub fn Request.json(r: Request) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse_bytes(r.body)? }
+
+/// The first field `name` of an `application/x-www-form-urlencoded` body, decoded.
+pub fn Request.form(r: Request, name: str) -> Option<std.bytes.Bytes> {
+    let at: u64 = 0
+    while at < r.body.len() {
+        let end = r.body.find_byte(at, r.body.len(), '&')
+        let eq = r.body.find_byte(at, end, '=')
+        if percent_decode(r.body[at..eq], true) is .Some(key) {
+            if key.view_of().eq(name) { return percent_decode(r.body[std.num.min(eq + 1, end)..end], true) }
+        }
+        at = end + 1
+    }
+    .None
+}
+
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    let l = c | 0x20
+    if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { 16 }
+}
+
+/// Undoes `%xx`, and `+` for a space where `plus`. `None` when an escape is broken.
+pub fn percent_decode(d: [u8], plus: bool) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        let c = d[at]
+        if c == '%' {
+            if at + 2 >= d.len() { return .None }
+            let hi = hex_digit(d[at + 1])
+            let lo = hex_digit(d[at + 2])
+            if hi == 16 || lo == 16 { return .None }
+            out.push_byte(hi << 4 | lo)
+            at += 3
+            continue
+        }
+        out.push_byte(if c == '+' && plus { ' ' } else { c })
+        at += 1
+    }
+    .Some(out)
+}
+
+/// A signed decimal that fits an `i64`, or `None`.
+pub fn parse_int(d: [u8]) -> Option<i64> {
+    let at: u64 = 0
+    let neg = d.len() > 0 && d[0] == '-'
+    if neg { at = 1 }
+    if at == d.len() { return .None }
+    let n: i64 = 0
+    while at < d.len() {
+        let c = d[at]
+        if c < '0' || c > '9' { return .None }
+        // Counted down, since the least i64 has no positive counterpart.
+        let digit = (c - '0').to_i64()
+        if n < (std.i64.MIN + digit) / 10 { return .None }
+        n = n * 10 - digit
+        at += 1
+    }
+    if neg { return .Some(n) }
+    if n == std.i64.MIN { .None } else { .Some(-n) }
+}

@@ -1,0 +1,153 @@
+namespace bloodline.web
+
+/// One route: a method, a pattern, and the function that answers. In a pattern, `{name}` matches one
+/// segment and a final `{name*}` everything left; up to four of them.
+pub struct Route<S> {
+    pub method: str
+    pub pattern: str
+    pub run: fn(mut S, Request, mut Reply)
+    /// Run first, in order. One that calls `Reply.fail` or `Reply.stop` has answered, and ends it.
+    pub guards: Vec<fn(mut S, Request, mut Reply)> = []
+}
+
+/// An application as a table of routes over its state, one state per worker.
+pub trait Site {
+    fn boot(b: bloodline.Boot) -> Self fails { bloodline.BootError }
+    fn routes() -> Vec<Route<Self>>
+    /// Always `{ run(mut s, req, mut reply) }`. Blood proves that a handler keeps nothing borrowed from
+    /// the request only where it knows the state's type, which is here and not in `Router`.
+    fn call(mut s: Self, run: fn(mut Self, Request, mut Reply), req: Request, mut reply: Reply)
+}
+
+priv struct Seg { priv text: str, priv catches: bool, priv rest: bool }
+
+/// The routes that share a pattern.
+priv struct Place { priv segs: Vec<Seg>, priv names: Vec<str>, priv routes: Vec<u64>, priv allow: str }
+
+/// Serves a `Site` by the first route that fits both path and method: literal patterns first, then
+/// ones with `{}` in the order given. `HEAD` falls back to `GET`; a known path with no route for the
+/// method answers 405 with `Allow`.
+pub struct Router<S> {
+    pub site: S
+    priv routes: Vec<Route<S>>
+    priv places: Vec<Place>
+    priv literal: Map<str, u64>
+    priv open: Vec<u64>
+}
+
+priv fn read_pattern(pattern: str) -> Place fails { bloodline.BootError } {
+    let p = Place { segs: [], names: [], routes: [], allow: "" }
+    if !pattern.starts_with("/") { fail bloodline.BootError { reason: "route `$pattern` does not start with /" } }
+    let d: [u8] = pattern
+    let at: u64 = 1
+    while at <= d.len() {
+        let end = d.find_byte(at, d.len(), '/')
+        let seg = d[at..end]
+        let text = std.bytes.to_str(seg) ?? ""
+        if seg.len() > 2 && seg[0] == '{' && seg[seg.len() - 1] == '}' {
+            let rest = seg[seg.len() - 2] == '*'
+            let name = std.bytes.to_str(seg[1..seg.len() - (if rest { 2 } else { 1 })]) ?? ""
+            if rest && end != d.len() { fail bloodline.BootError { reason: "route `$pattern`: `*` is only for the last segment" } }
+            if name.is_empty() || p.names.contains(name) || p.names.len() == 4 { fail bloodline.BootError { reason: "route `$pattern`: bad `{}` name" } }
+            p.names.push(name)
+            p.segs.push(Seg { text: "", catches: true, rest })
+        } else {
+            if text.contains("{") || text.contains("}") { fail bloodline.BootError { reason: "route `$pattern`: `{}` takes a whole segment" } }
+            p.segs.push(Seg { text, catches: false, rest: false })
+        }
+        at = end + 1
+    }
+    p
+}
+
+/// Whether `path` fits, filling `caught`.
+priv fn fits(p: Place, path: [u8], mut caught: Caught) -> bool {
+    let at: u64 = 1
+    let k: u64 = 0
+    for i in 0..p.segs.len() {
+        if at > path.len() { return false }
+        let end = if p.segs[i].rest { path.len() } else { path.find_byte(at, path.len(), '/') }
+        if p.segs[i].catches {
+            if end == at { return false }
+            caught.from[k] = at.to_u32()
+            caught.to[k] = end.to_u32()
+            k += 1
+        } else if !path[at..end].eq(p.segs[i].text) { return false }
+        at = end + 1
+    }
+    at == path.len() + 1
+}
+
+/// The route for `method` at a place, or `std.u64.MAX`.
+priv fn route_of<S>(r: Router<S>, place: u64, method: [u8]) -> u64 {
+    let hit = std.u64.MAX
+    for i in r.places[place].routes {
+        if method.eq(r.routes[i].method) { return i }
+        if method.eq(b"HEAD") && r.routes[i].method == "GET" { hit = i }
+    }
+    hit
+}
+
+impl<S: Site> App for Router<S> {
+    fn boot(b: bloodline.Boot) -> Router<S> fails { bloodline.BootError } {
+        let site: S = S.boot(b)?
+        let r = Router<S> { site: move site, routes: S.routes(), places: [], literal: Map.new(), open: [] }
+        let seen: Map<str, u64> = Map.new()
+        for i in 0..r.routes.len() {
+            let at = seen.lookup_str(r.routes[i].pattern) ?? r.places.len()
+            if at == r.places.len() {
+                let p = read_pattern(r.routes[i].pattern)?
+                seen.insert(r.routes[i].pattern.clone(), at)
+                if p.names.len() == 0 { r.literal.insert(r.routes[i].pattern.clone(), at) } else { r.open.push(at) }
+                r.places.push(move p)
+            }
+            for k in r.places[at].routes {
+                if r.routes[k].method == r.routes[i].method {
+                    fail bloodline.BootError { reason: "two routes for ${r.routes[i].method} ${r.routes[i].pattern}" }
+                }
+            }
+            if !r.places[at].allow.is_empty() { r.places[at].allow.push(", ") }
+            r.places[at].allow.push(r.routes[i].method)
+            r.places[at].routes.push(i)
+        }
+        r
+    }
+
+    fn handle(mut r: Router<S>, req: Request, mut reply: Reply) {
+        let caught = Caught {}
+        let literal = r.literal.lookup_bytes(req.path) ?? std.u64.MAX
+        let place = literal
+        let hit = if literal == std.u64.MAX { literal } else { route_of(r, literal, req.method) }
+        let known = literal != std.u64.MAX
+        if hit == std.u64.MAX {
+            for i in r.open {
+                if !fits(r.places[i], req.path, mut caught) { continue }
+                known = true
+                place = i
+                hit = route_of(r, i, req.method)
+                if hit != std.u64.MAX { break }
+            }
+        }
+        if !known {
+            reply.fail(404)
+            return
+        }
+        if hit == std.u64.MAX {
+            reply.fail(405)
+            let allow = if literal == std.u64.MAX { "" } else { r.places[literal].allow.clone() }
+            for i in r.open {
+                if !fits(r.places[i], req.path, mut caught) { continue }
+                if !allow.is_empty() { allow.push(", ") }
+                allow.push(r.places[i].allow)
+            }
+            reply.header("allow", allow) ?? ()
+            return
+        }
+        let routed = Request { names: r.places[place].names, caught, ..req }
+        for g in 0..r.routes[hit].guards.len() {
+            r.site.call(r.routes[hit].guards[g], routed, mut reply)
+            if reply.is_answered() { return }
+        }
+        r.site.call(r.routes[hit].run, routed, mut reply)
+    }
+}

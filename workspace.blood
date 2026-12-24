@@ -1,0 +1,10 @@
+/// `bloodline` is the framework, `bloodline.tls` its TLS provider, `arena` the HttpArena entry.
+Workspace {
+    members: ["pkg/bloodline", "pkg/tls13", "pkg/tlscore", "arena", "examples/hello", "examples/kv", "examples/notes"]
+    toolchain: "0.0.21"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

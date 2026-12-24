@@ -1,0 +1,7 @@
+/// `bloodline.tlscore`: Blood's own `tls` package with one rule relaxed. See README.md; do not edit
+/// the sources by hand, `sync.sh` writes them.
+Package {
+    name: "bloodline.tlscore"
+    version: "0.0.21"
+    caps: [.Fs]
+}

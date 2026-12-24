@@ -1,0 +1,9 @@
+/// The HttpArena entry: the benchmark's routes on `bloodline`.
+Package {
+    name: "arena"
+    entry: "arena.main"
+    deps: [
+        Dep { name: "bloodline", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodline.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

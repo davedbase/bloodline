@@ -1,0 +1,44 @@
+namespace bloodline
+
+/// Two protocols on one worker, chosen by listener: the first port speaks `A`, the rest `B`, which
+/// sees them numbered from 0. Nest it for more.
+pub struct ByPort<A, B> {
+    priv a: A
+    priv b: B
+    priv is_a: Vec<bool>
+}
+
+impl<A: Protocol + ?Discard, B: Protocol + ?Discard> Protocol for ByPort<A, B> {
+    fn boot(b: Boot) -> ByPort<A, B> fails { BootError } {
+        let first: A = A.boot(b)?
+        let rest: B = B.boot(b) catch { e => {
+            first.stop()
+            fail e
+        } }
+        ByPort<A, B> { a: move first, b: move rest, is_a: [] }
+    }
+    fn alpn(port: u64) -> Vec<str> { if port == 0 { A.alpn(0) } else { B.alpn(port - 1) } }
+    fn opened(mut m: ByPort<A, B>, slot: u64, port: u64, mut out: Out) {
+        while m.is_a.len() <= slot { m.is_a.push(true) }
+        m.is_a[slot] = port == 0
+        if port == 0 { m.a.opened(slot, 0, mut out) } else { m.b.opened(slot, port - 1, mut out) }
+    }
+    @inline
+    fn received(mut m: ByPort<A, B>, slot: u64, rx: [u8], mut out: Out) -> u64 {
+        if m.is_a[slot] { m.a.received(slot, rx, mut out) } else { m.b.received(slot, rx, mut out) }
+    }
+    fn loaded(mut m: ByPort<A, B>, slot: u64, file: File, mut out: Out) {
+        if m.is_a[slot] { m.a.loaded(slot, file, mut out) } else { m.b.loaded(slot, file, mut out) }
+    }
+    fn woke(mut m: ByPort<A, B>, slot: u64, tag: u64, mut out: Out) {
+        if m.is_a[slot] { m.a.woke(slot, tag, mut out) } else { m.b.woke(slot, tag, mut out) }
+    }
+    fn closed(mut m: ByPort<A, B>, slot: u64) {
+        if m.is_a[slot] { m.a.closed(slot) } else { m.b.closed(slot) }
+    }
+    fn stop(move m: ByPort<A, B>) {
+        let ByPort { a, b, .. } = m
+        a.stop()
+        b.stop()
+    }
+}

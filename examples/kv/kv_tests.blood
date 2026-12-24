@@ -1,0 +1,22 @@
+namespace kv
+
+/// The server's side of a conversation, with the client's bytes cut in two at `cut`.
+priv fn talk(wire: [u8], cut: u64) -> str fails { bloodline.BootError } {
+    let kv = Kv.boot(bloodline.Boot { worker: 0, seed: [0; 32], values: Map.new() })?
+    let out = bloodline.Out.new()
+    let used = kv.received(0, wire[..cut], mut out)
+    let _ = kv.received(0, wire[used..], mut out)
+    out.tx.to_str() ?? ""
+}
+
+test "a conversation reads the same wherever the network cuts it" {
+    let wire: [u8] = b"SET a 1\nGET a\nDEL a\nGET a\nWHAT\n"
+    for cut in 0..wire.len() { assert talk(wire, cut)? == "OK\n1\nOK\n(none)\nERR\n" }
+}
+
+test "nothing is answered past a wait" {
+    let kv = Kv.boot(bloodline.Boot { worker: 0, seed: [0; 32], values: Map.new() })?
+    let out = bloodline.Out.new()
+    assert kv.received(0, b"WAIT 5\nGET a\n", mut out) == 7
+    assert out.hold && out.wakes.len() == 1 && out.tx.len() == 0
+}

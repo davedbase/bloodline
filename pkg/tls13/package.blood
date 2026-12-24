@@ -1,0 +1,9 @@
+/// `bloodline.tls`: TLS 1.3 for `bloodline` over a copy of Blood's own `tls` package. No C.
+Package {
+    name: "bloodline.tls"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bloodline", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodline.tlscore", caps: [.Fs] }
+    ]
+}

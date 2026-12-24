@@ -1,0 +1,134 @@
+namespace bloodline.web
+
+priv struct Site1 { priv calls: u64 }
+
+priv fn say(mut s: Site1, req: Request, mut reply: Reply) {
+    s.calls += 1
+    reply.body.push_bytes(req.path_param("a") ?? b"-")
+    reply.body.push_byte('|')
+    reply.body.push_bytes(req.path_param("rest") ?? b"-")
+}
+priv fn fixed(mut _s: Site1, _req: Request, mut reply: Reply) { reply.body.push_str("fixed") }
+priv fn long(mut _s: Site1, _req: Request, mut reply: Reply) { for _ in 0..200 { reply.body.push_str("hello ") } }
+priv fn locked(mut _s: Site1, req: Request, mut reply: Reply) {
+    if !(req.header(b"authorization") ?? b"").eq(b"yes") { reply.fail(401) }
+}
+
+impl Site for Site1 {
+    fn boot(_b: bloodline.Boot) -> Site1 fails { bloodline.BootError } { Site1 { calls: 0 } }
+    fn call(mut s: Site1, run: fn(mut Site1, Request, mut Reply), req: Request, mut reply: Reply) { run(mut s, req, mut reply) }
+    fn routes() -> Vec<Route<Site1>> {
+        [
+            Route { method: "GET", pattern: "/x/{a}", run: say }
+            Route { method: "GET", pattern: "/x/fixed", run: fixed }
+            Route { method: "GET", pattern: "/f/{a}/{rest*}", run: say }
+            Route { method: "POST", pattern: "/x/{a}", run: say }
+            Route { method: "GET", pattern: "/locked", run: fixed, guards: [locked] }
+            Route { method: "GET", pattern: "/long", run: long }
+            Route { method: "DELETE", pattern: "/x/{other}", run: fixed }
+            Route { method: "POST", pattern: "/x/only", run: fixed }
+        ]
+    }
+}
+
+priv fn booted() -> bloodline.Boot { bloodline.Boot { worker: 0, seed: [0; 32], values: Map.new() } }
+
+priv fn request(method: [u8], path: [u8], head: [u8], names: [str]) -> Request from { method, path, head, names } {
+    Request { method, path, query: b"", head, body: b"", names, caught: Caught.none() }
+}
+
+priv fn visit(method: [u8], path: [u8], head: [u8]) -> str fails { bloodline.BootError } {
+    let r: Router<Site1> = Router.boot(booted())?
+    let reply = Reply.new()
+    r.handle(request(method, path, head, []), mut reply)
+    "${reply.status} ${std.text.from_utf8_lossy(reply.body)}"
+}
+
+test "routes match by path, then method" {
+    assert visit(b"GET", b"/x/7", b"")? == "200 7|-"
+    assert visit(b"GET", b"/x/fixed", b"")? == "200 fixed"
+    assert visit(b"HEAD", b"/x/fixed", b"")? == "200 fixed"
+    assert visit(b"GET", b"/f/1/2/3", b"")? == "200 1|2/3"
+    assert visit(b"PUT", b"/x/7", b"")? == "405 Method Not Allowed"
+    // The same shape under another name, and a literal that has no route for the method.
+    assert visit(b"DELETE", b"/x/7", b"")? == "200 fixed"
+    assert visit(b"GET", b"/x/only", b"")? == "200 only|-"
+    for p in ["/x/", "/x", "/", "/x/7/", "/f/1", "/f/1/", "//x/7"] { assert visit(b"GET", p, b"")? == "404 Not Found" }
+}
+
+test "a guard that answers ends the request" {
+    assert visit(b"GET", b"/locked", b"")? == "401 Unauthorized"
+    assert visit(b"GET", b"/locked", b"authorization: yes\r\n")? == "200 fixed"
+}
+
+test "patterns that cannot work are refused at boot" {
+    for p in ["x", "/{a}/{a}", "/{r*}/x", "/a{b}", "/{a}/{b}/{c}/{d}/{e}"] { assert (try read_pattern(p)) is .Err(_) }
+}
+
+test "gzip runs after the handler and only when it is wanted" {
+    let app: With<Gzip, Router<Site1>> = With.boot(booted())?
+    let reply = Reply.new()
+    app.handle(request(b"GET", b"/long", b"accept-encoding: br, gzip\r\n", []), mut reply)
+    assert reply.body.len() < 200
+    assert std.text.from_utf8_lossy(reply.header_lines()).contains("content-encoding: gzip")
+    reply.clear()
+    app.handle(request(b"GET", b"/long", b"accept-encoding: gzip;q=0\r\n", []), mut reply)
+    assert reply.body.len() == 1200
+    assert std.text.from_utf8_lossy(reply.header_lines()) == "vary: accept-encoding\r\n"
+}
+
+test "a served path stays inside its directory" {
+    for p in ["..", "../x", "a/../b", "a/..", ".", "./a", "/a", "a//b", "a/", "", "%2e%2e/x", "..%2fx", "a%00", "a\\b", "%", "%zz", "%ff"] {
+        assert safe_path(p) is .None
+    }
+    assert safe_path("a%20b/c.txt") == .Some("a b/c.txt")
+    assert safe_path("...") == .Some("...")
+}
+
+test "a header value cannot end its line" {
+    let reply = Reply.new()
+    assert (try reply.header("x-a", b"1\r\nx-b: 2")) is .Err(_)
+    assert (try reply.header("x a", b"1")) is .Err(_)
+    reply.header("X-A", b"1")?
+    assert std.text.from_utf8_lossy(reply.header_lines()) == "x-a: 1\r\n"
+}
+
+test "form fields are decoded" {
+    let r = Request { method: b"POST", path: b"/", query: b"", head: b"", body: b"a=1&b%20c=x+y%26&d", names: [], caught: Caught.none() }
+    let .Some(v) = r.form("b c") else { assert false }
+    assert std.text.from_utf8_lossy(v) == "x y&"
+    let .Some(d) = r.form("d") else { assert false }
+    assert d.len() == 0
+    assert r.form("e") is .None
+}
+
+test "integers are read to the ends of their range" {
+    assert parse_int(b"9223372036854775807") == .Some(std.i64.MAX)
+    assert parse_int(b"-9223372036854775808") == .Some(std.i64.MIN)
+    assert parse_int(b"0000000000000000000007") == .Some(7)
+    for bad in ["9223372036854775808", "-9223372036854775809", "", "-", "1a", "99999999999999999999"] { assert parse_int(bad) is .None }
+}
+
+test "a refused coding is not used, however it is written" {
+    assert codings(b"gzip;Q=0, br;q=0.0") == 0
+    assert codings(b"GZIP;q=0.5,br") == bloodline.GZIP | bloodline.BROTLI
+}
+
+test "a missing file keeps a middleware's headers" {
+    let reply = Reply.new()
+    reply.header("x-frame-options", b"DENY")?
+    reply.fail(404)
+    assert std.text.from_utf8_lossy(reply.header_lines()) == "x-frame-options: DENY\r\n"
+}
+
+test "a JSON answer is whole whatever the length of the one before" {
+    let reply = Reply.new()
+    for n in [0u64, 3000, 1, 90000, 89000, 2, 255, 256, 257, 576, 577] {
+        let text = ""
+        for _i in 0..n { text.push("\"") }
+        reply.clear()
+        reply.json(text)
+        assert std.text.from_utf8_lossy(reply.body.view_of()) == std.json.encode(text)
+        assert reply.content_type == "application/json"
+    }
+}

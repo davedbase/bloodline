@@ -1,0 +1,58 @@
+/// A key-value store that speaks lines: `SET key value`, `GET key`, `DEL key`, `WAIT ms`, `QUIT`.
+namespace kv
+
+priv const LINE_MAX: u64 = 4096
+
+/// One per worker, so each worker has a store of its own: run it with one.
+pub struct Kv { priv data: Map<str, str>, priv served: u64 }
+
+priv fn answer(mut kv: Kv, line: [u8], mut out: bloodline.Out) {
+    kv.served += 1
+    let text = std.bytes.to_str(line) ?? ""
+    let words = text.split(" ")
+    let verb = if words.len() > 0 { words[0].clone() } else { "" }
+    if verb == "SET" && words.len() == 3 {
+        kv.data.insert(words[1].clone(), words[2].clone())
+        out.tx.push_str("OK\n")
+    } else if verb == "GET" && words.len() == 2 {
+        out.tx.push_str(kv.data.lookup_str(words[1]) ?? "(none)")
+        out.tx.push_str("\n")
+    } else if verb == "DEL" && words.len() == 2 {
+        let _ = kv.data.remove(words[1])
+        out.tx.push_str("OK\n")
+    } else if verb == "WAIT" && words.len() == 2 {
+        // `hold` keeps later lines waiting, so answers stay in order.
+        out.wakes.push(bloodline.Wake { ms: std.num.parse_u64(words[1]) ?? 0, tag: 0 })
+        out.hold = true
+    } else if verb == "QUIT" {
+        out.tx.push_str("BYE\n")
+        out.close = true
+    } else {
+        out.tx.push_str("ERR\n")
+    }
+}
+
+impl bloodline.Protocol for Kv {
+    fn boot(_b: bloodline.Boot) -> Kv fails { bloodline.BootError } { Kv { data: Map.new(), served: 0 } }
+    fn alpn(_port: u64) -> Vec<str> { ["kv"] }
+    fn opened(mut _kv: Kv, _slot: u64, _port: u64, mut out: bloodline.Out) { out.tx.push_str("HELLO\n") }
+
+    fn received(mut kv: Kv, _slot: u64, rx: [u8], mut out: bloodline.Out) -> u64 {
+        let at: u64 = 0
+        while !out.hold && !out.close && out.tx.len() < bloodline.TURN_MAX {
+            let end = rx.find_byte(at, rx.len(), '\n')
+            if end == rx.len() {
+                if end - at > LINE_MAX { out.close = true }
+                break
+            }
+            answer(mut kv, rx[at..end], mut out)
+            at = end + 1
+        }
+        at
+    }
+
+    fn woke(mut _kv: Kv, _slot: u64, _tag: u64, mut out: bloodline.Out) { out.tx.push_str("OK\n") }
+    fn loaded(mut _kv: Kv, _slot: u64, _file: bloodline.File, mut _out: bloodline.Out) {}
+    fn closed(mut _kv: Kv, _slot: u64) {}
+    fn stop(move _kv: Kv) {}
+}

@@ -1,0 +1,211 @@
+/// The HttpArena entry: the benchmark's routes on `bloodline`.
+namespace arena
+
+@derive(std.Json)
+pub struct Rating { pub score: i64, pub count: i64 }
+
+@derive(std.Json)
+pub struct Item {
+    pub id: i64
+    pub name: str
+    pub category: str
+    pub price: i64
+    pub quantity: i64
+    pub active: bool
+    pub tags: Vec<str>
+    pub rating: Rating
+}
+
+/// The benchmark's routes and the dataset, parsed once per worker.
+pub struct Bench { priv items: Vec<Item>, priv assets: str }
+
+priv fn int_param(req: bloodline.web.Request, name: [u8], otherwise: i64) -> Option<i64> {
+    let .Some(raw) = req.query_param(name) else { return .Some(otherwise) }
+    bloodline.web.parse_int(raw)
+}
+
+priv fn sum(mut _s: Bench, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    let .Some(a) = int_param(req, b"a", 0) else { return reply.fail(400) }
+    let .Some(b) = int_param(req, b"b", 0) else { return reply.fail(400) }
+    let extra: i64 = 0
+    if req.method.eq(b"POST") {
+        let .Some(n) = bloodline.web.parse_int(bloodline.web.trim(req.body)) else { return reply.fail(400) }
+        extra = n
+    }
+    reply.body.push_i64(a.wrapping_add(b).wrapping_add(extra))
+}
+
+priv fn delay(mut _s: Bench, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    let ms = bloodline.web.parse_int(req.path_param("ms") ?? b"") ?? -1
+    if ms < 0 || ms > 60000 { return reply.fail(400) }
+    reply.delay_ms = ms.to_u64()
+    reply.body.push_i64(ms)
+}
+
+priv fn echo(mut _s: Bench, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    reply.content_type = "application/octet-stream"
+    reply.body.push_bytes(req.body)
+}
+
+priv fn asset(mut s: Bench, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    reply.file(req, s.assets, req.path_param("path") ?? b"")
+}
+
+/// The first `count` items of the dataset, each with `price * quantity * m`.
+priv fn items(mut s: Bench, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    let asked = bloodline.web.parse_int(req.path_param("count") ?? b"") ?? -1
+    let .Some(m) = int_param(req, b"m", 1) else { return reply.fail(400) }
+    if asked < 0 { return reply.fail(400) }
+    let count = std.num.min(asked.to_u64(), s.items.len())
+    let w = reply.json_writer()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    for i in 0..count {
+        let it = s.items.get_view(i) ?? break
+        w.begin_object()
+        w.key("id")
+        w.i64(it.id)
+        w.key("name")
+        w.str(it.name)
+        w.key("category")
+        w.str(it.category)
+        w.key("price")
+        w.i64(it.price)
+        w.key("quantity")
+        w.i64(it.quantity)
+        w.key("active")
+        w.bool(it.active)
+        w.key("tags")
+        w.value(it.tags)
+        w.key("rating")
+        w.value(it.rating)
+        w.key("total")
+        w.i64(it.price.wrapping_mul(it.quantity).wrapping_mul(m))
+        w.end_object()
+    }
+    w.end_array()
+    w.key("count")
+    w.u64(count)
+    w.end_object()
+    reply.send_json(move w)
+}
+
+/// Reverses every array in `v`, then rotates it right by `k`, which comes to reversing its first
+/// `k % len` elements and the others, each on their own.
+priv fn reordered(move v: std.json.Value, k: u64) -> std.json.Value {
+    match move v {
+        .List { items } => {
+            let n = items.len()
+            let split = if n > 0 { k % n } else { 0 }
+            flip(mut items, 0, split)
+            flip(mut items, split, n)
+            reorder_within(mut items, k)
+            .List { items: move items }
+        }
+        .Object { keys, values } => {
+            reorder_within(mut values, k)
+            .Object { keys: move keys, values: move values }
+        }
+        other => other
+    }
+}
+
+/// Only what can hold an array is taken out and put back.
+priv fn reorder_within(mut items: buf<std.json.Value>, k: u64) {
+    for i in 0..items.len() {
+        if items[i] is .List { .. } | .Object { .. } {
+            items[i] = reordered(std.mem.replace(mut items[i], .Null), k)
+        }
+    }
+}
+
+priv fn flip(mut items: buf<std.json.Value>, from: u64, to: u64) {
+    let a = from
+    let b = to
+    while a + 1 < b {
+        b -= 1
+        std.buf.swap(mut items, a, b)
+        a += 1
+    }
+}
+
+priv fn turn_round(mut _s: Bench, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    let k = bloodline.web.parse_int(req.query_param(b"k") ?? b"") ?? -1
+    if k < 0 { return reply.fail(400) }
+    let doc = req.json() catch { std.json.Bad { .. } => return reply.fail(400) }
+    reply.json(reordered(move doc, k.to_u64()))
+}
+
+impl bloodline.web.Site for Bench {
+    fn boot(b: bloodline.Boot) -> Bench fails { bloodline.BootError } {
+        let text = b.values.lookup_str("dataset") ?? "[]"
+        let items: Vec<Item> = std.json.decode(text) catch { std.json.Bad { .. } => fail bloodline.BootError { reason: "the dataset is not what /json expects" } }
+        Bench { items, assets: b.values.lookup_str("static") ?? "/data/static" }
+    }
+    fn call(mut s: Bench, run: fn(mut Bench, bloodline.web.Request, mut bloodline.web.Reply), req: bloodline.web.Request, mut reply: bloodline.web.Reply) { run(mut s, req, mut reply) }
+    fn routes() -> Vec<bloodline.web.Route<Bench>> {
+        [
+            bloodline.web.Route { method: "GET", pattern: "/baseline11", run: sum }
+            bloodline.web.Route { method: "POST", pattern: "/baseline11", run: sum }
+            bloodline.web.Route { method: "GET", pattern: "/baseline2", run: sum }
+            bloodline.web.Route { method: "POST", pattern: "/baseline2", run: sum }
+            bloodline.web.Route { method: "GET", pattern: "/delay/{ms}", run: delay }
+            bloodline.web.Route { method: "POST", pattern: "/echo", run: echo }
+            bloodline.web.Route { method: "GET", pattern: "/json/{count}", run: items }
+            bloodline.web.Route { method: "POST", pattern: "/json", run: turn_round }
+            bloodline.web.Route { method: "GET", pattern: "/static/{path*}", run: asset }
+        ]
+    }
+}
+
+pub struct Echo {}
+
+impl bloodline.ws.Messages for Echo {
+    fn boot(_b: bloodline.Boot) -> Echo fails { bloodline.BootError } { Echo {} }
+    fn wants(_e: Echo, path: [u8]) -> bool { path.eq(b"/ws") }
+    fn message(mut _e: Echo, _slot: u64, opcode: u8, payload: [u8], mut tx: std.bytes.Bytes) {
+        bloodline.ws.push_frame(mut tx, opcode, payload)
+    }
+    fn closed(mut _e: Echo, _slot: u64) {}
+}
+
+/// 8080: HTTP/1.1 and WebSocket. 8082: HTTP/2 without TLS. With certificates, 8081 is HTTP/1.1 and
+/// 8443 HTTP/2, both over TLS.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { std.tasks.PoolTasks } {
+        let asked = std.num.parse_u64(std.sys.Env.var("WORKERS") ?? "0") ?? 0
+        let workers = if asked > 0 { asked } else { std.tasks.Tasks.width() }
+        let certs = std.sys.Env.var("CERTS") ?? "/certs"
+        let values: Map<str, str> = Map.new()
+        values.insert("dataset", std.sys.Fs.read_text(std.sys.Env.var("DATASET") ?? "/data/dataset.json") ?? "[]")
+        values.insert("static", std.sys.Env.var("STATIC") ?? "/data/static")
+        // The arena weighs requests per second against size squared, and level 1 does best by that.
+        values.insert("gzip.level", std.sys.Env.var("GZIP_LEVEL") ?? "1")
+        let cfg = bloodline.ServeConfig {
+            listeners: [bloodline.Listen { port: 8080 }, bloodline.Listen { port: 8082 }]
+            cert_pem: std.sys.Fs.read_text("$certs/server.crt") ?? ""
+            key_pem: std.sys.Fs.read_text("$certs/server.key") ?? ""
+            idle_ms: std.num.parse_u64(std.sys.Env.var("IDLE_MS") ?? "60000") ?? 60000
+            values: move values
+        }
+        if !cfg.cert_pem.is_empty() {
+            cfg.listeners.push(bloodline.Listen { port: 8081, tls: true })
+            cfg.listeners.push(bloodline.Listen { port: 8443, tls: true })
+        }
+        let stop = std.sync.Atomic.new(false)
+        try {
+            bloodline.serve<bloodline.ByPort<
+                bloodline.h1.Http1<bloodline.web.With<bloodline.web.Gzip, bloodline.web.Router<Bench>>, bloodline.ws.WebSocket<Echo>>,
+                bloodline.ByPort<
+                    bloodline.h2.Http2<bloodline.web.With<bloodline.web.Gzip, bloodline.web.Router<Bench>>>,
+                    bloodline.ByPort<bloodline.h1.Http1<bloodline.web.With<bloodline.web.Gzip, bloodline.web.Router<Bench>>, bloodline.h1.NoUpgrade>, bloodline.h2.Http2<bloodline.web.With<bloodline.web.Gzip, bloodline.web.Router<Bench>>>>,
+                >,
+            >, bloodline.tls.Tls13>(workers, cfg, stop)?
+            0
+        } catch { std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("bloodline: $kind $path")
+            1
+        } }
+    }
+}

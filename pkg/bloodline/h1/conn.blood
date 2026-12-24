@@ -1,0 +1,303 @@
+namespace bloodline.h1
+
+/// What takes over a connection whose request asked to upgrade.
+pub trait Upgrade {
+    fn boot(b: bloodline.Boot) -> Self fails { bloodline.BootError }
+    /// Whether this request asks for the protocol spoken here. Any other `Upgrade` is ignored, as
+    /// RFC 9110 allows, and the request answered as usual.
+    fn wants(u: Self, req: bloodline.web.Request) -> bool
+    /// Answers an upgrade request on `slot`. Writes the `101` and returns `true` to take the
+    /// connection, or fills `reply` and returns `false` to leave it with HTTP.
+    fn accept(mut u: Self, slot: u64, req: bloodline.web.Request, mut reply: bloodline.web.Reply, mut out: bloodline.Out) -> bool
+    fn received(mut u: Self, slot: u64, rx: [u8], mut out: bloodline.Out) -> u64
+    fn closed(mut u: Self, slot: u64)
+}
+
+/// An `Upgrade` that takes nothing.
+pub struct NoUpgrade {}
+impl Upgrade for NoUpgrade {
+    fn boot(_b: bloodline.Boot) -> NoUpgrade fails { bloodline.BootError } { NoUpgrade {} }
+    fn wants(_u: NoUpgrade, _req: bloodline.web.Request) -> bool { false }
+    fn accept(mut _u: NoUpgrade, _slot: u64, _req: bloodline.web.Request, mut reply: bloodline.web.Reply, mut _out: bloodline.Out) -> bool {
+        reply.fail(501)
+        false
+    }
+    fn received(mut _u: NoUpgrade, _slot: u64, rx: [u8], mut _out: bloodline.Out) -> u64 { rx.len() }
+    fn closed(mut _u: NoUpgrade, _slot: u64) {}
+}
+
+priv const UPGRADED: u8 = 1
+priv const DONE: u8 = 2
+/// `100 Continue` is already sent for the request at the front.
+priv const CONTINUED: u8 = 4
+/// The answer waiting on a timer closes the connection.
+priv const CLOSE_AFTER: u8 = 8
+/// Part of the front request's chunked body is decoded and waiting in `partial`.
+priv const PARTIAL: u8 = 16
+
+/// `sending` holds the rest of the file that answers the last request.
+priv const SENDING: u8 = 32
+
+/// What an answer does with the connection: keeps it, closes it, or keeps it and says so.
+priv const KEEP: u8 = 0
+priv const CLOSE: u8 = 1
+priv const ANNOUNCE: u8 = 2
+
+/// An answer that is a file, waiting for its timer.
+priv struct LateFile { priv reply: bloodline.web.Reply, priv after: u8 }
+
+/// A chunked body still arriving, so what is decoded is not decoded again.
+priv struct Partial { priv at: u64, priv body: std.bytes.Bytes }
+
+/// HTTP/1.1 with keep-alive and pipelining, serving `A` and handing upgrades to `U`.
+pub struct Http1<A, U> {
+    pub app: A
+    pub up: U
+    priv reply: bloodline.web.Reply
+    priv chunks: std.bytes.Bytes
+    priv flags: Vec<u8>
+    priv partial: Map<u64, Partial>
+    /// Answers held back by `bloodline.web.Reply.delay_ms`, by slot.
+    priv held: Map<u64, std.bytes.Bytes>
+    /// About the request whose file is being read.
+    priv file_head_only: bool = false
+    priv file_after: u8 = 0
+    priv sending: Map<u64, bloodline.FileAsk>
+    priv late_files: Map<u64, LateFile>
+}
+
+@inline
+priv fn push_reply(mut tx: std.bytes.Bytes, reply: bloodline.web.Reply, body: [u8], len: u64, head_only: bool, after: u8, date: [u8]) {
+    if reply.status == 200 {
+        tx.push_bytes(b"HTTP/1.1 200 OK\r\n")
+    } else {
+        tx.push_bytes(b"HTTP/1.1 ")
+        tx.push_u64(reply.status.to_u64())
+        tx.push_byte(' ')
+        tx.push_str(bloodline.web.reason(reply.status))
+        tx.push_bytes(b"\r\n")
+    }
+    tx.push_bytes(date)
+    let bodiless = bloodline.web.is_bodiless(reply.status)
+    if !bodiless {
+        // An application's own string, so it must not be able to end the line.
+        if bloodline.web.is_field_value(reply.content_type) {
+            tx.push_bytes(b"Content-Type: ")
+            tx.push_str(reply.content_type)
+            tx.push_bytes(b"\r\n")
+        }
+        tx.push_bytes(b"Content-Length: ")
+        tx.push_u64(len)
+        tx.push_bytes(b"\r\n")
+    }
+    tx.push_bytes(reply.header_lines())
+    if after == CLOSE { tx.push_bytes(b"Connection: close\r\n") } else if after == ANNOUNCE { tx.push_bytes(b"Connection: keep-alive\r\n") }
+    tx.push_bytes(b"\r\n")
+    if !head_only && !bodiless { tx.push_bytes(body) }
+}
+
+/// Sends the finished `h.reply`, or starts the timer that will. Returns whether HTTP goes on.
+priv fn finish<A: bloodline.web.App, U: Upgrade>(mut h: Http1<A, U>, slot: u64, head_only: bool, after: u8, mut out: bloodline.Out) -> bool {
+    if h.reply.delay_ms > 0 {
+        let late = std.bytes.Bytes.with_capacity(h.reply.body.len() + 256)
+        push_reply(mut late, h.reply, h.reply.body, h.reply.body.len(), head_only, after, out.date)
+        h.held.insert(slot, move late)
+        if after == CLOSE { h.flags[slot] = h.flags[slot] | CLOSE_AFTER }
+        out.wakes.push(bloodline.Wake { ms: h.reply.delay_ms, tag: 0 })
+        out.hold = true
+        return false
+    }
+    push_reply(mut out.tx, h.reply, h.reply.body, h.reply.body.len(), head_only, after, out.date)
+    if after == CLOSE { close(mut h, slot, mut out) }
+    after != CLOSE
+}
+
+priv fn close<A: bloodline.web.App, U: Upgrade>(mut h: Http1<A, U>, slot: u64, mut out: bloodline.Out) {
+    h.flags[slot] = h.flags[slot] | DONE
+    out.close = true
+}
+
+/// Answers what cannot be served, and closes: where the next request would begin is not known.
+priv fn refuse<A: bloodline.web.App, U: Upgrade>(mut h: Http1<A, U>, slot: u64, status: u16, mut out: bloodline.Out) {
+    h.reply.clear()
+    h.reply.fail(status)
+    push_reply(mut out.tx, h.reply, h.reply.body, h.reply.body.len(), false, CLOSE, out.date)
+    close(mut h, slot, mut out)
+    out.linger = true
+}
+
+/// Notes what is left of a file after `f`, or ends the answer.
+priv fn send_on<A: bloodline.web.App, U: Upgrade>(mut h: Http1<A, U>, slot: u64, f: bloodline.File, mut out: bloodline.Out) {
+    let next = f.from + f.body.len()
+    if next < f.len {
+        h.flags[slot] = h.flags[slot] | SENDING
+        h.sending.insert(slot, bloodline.FileAsk { path: std.bytes.to_str(f.path) ?? "", from: next, same: std.bytes.to_str(f.etag) ?? "" })
+        return
+    }
+    if (h.flags[slot] & CLOSE_AFTER) != 0 { close(mut h, slot, mut out) }
+}
+
+impl<A: bloodline.web.App, U: Upgrade> bloodline.Protocol for Http1<A, U> {
+    fn alpn(_port: u64) -> Vec<str> { ["http/1.1"] }
+
+    fn stop(move _h: Http1<A, U>) {}
+
+    fn boot(b: bloodline.Boot) -> Http1<A, U> fails { bloodline.BootError } {
+        Http1<A, U> {
+            app: A.boot(b)?
+            up: U.boot(b)?
+            reply: bloodline.web.Reply.new()
+            chunks: std.bytes.Bytes.new()
+            flags: []
+            partial: Map.new()
+            held: Map.new()
+            sending: Map.new()
+            late_files: Map.new()
+        }
+    }
+
+    fn opened(mut h: Http1<A, U>, slot: u64, _port: u64, mut _out: bloodline.Out) {
+        while h.flags.len() <= slot { h.flags.push(0) }
+        h.flags[slot] = 0
+    }
+
+    fn received(mut h: Http1<A, U>, slot: u64, rx: [u8], mut out: bloodline.Out) -> u64 {
+        if (h.flags[slot] & UPGRADED) != 0 { return h.up.received(slot, rx, mut out) }
+        let at: u64 = 0
+        if (h.flags[slot] & SENDING) != 0 {
+            h.flags[slot] = h.flags[slot] & ~SENDING
+            out.file = h.sending.remove(slot)
+            return 0
+        }
+        while at < rx.len() && out.tx.len() < bloodline.TURN_MAX {
+            // A refused or closing connection drops what follows.
+            if (h.flags[slot] & DONE) != 0 { return rx.len() }
+            let rest = rx[at..]
+            let head = match parse_head(rest) {
+                .More => return at
+                .Bad(status) => {
+                    refuse(mut h, slot, status, mut out)
+                    return rx.len()
+                }
+                .Ready(head) => head
+            }
+            let used = head.end + head.body_len
+            if head.chunked {
+                let chunk_at = head.end
+                h.chunks.clear()
+                if (h.flags[slot] & PARTIAL) != 0 {
+                    h.flags[slot] = h.flags[slot] & ~PARTIAL
+                    if h.partial.remove(slot) is .Some(p) {
+                        chunk_at = p.at
+                        h.chunks = p.body
+                    }
+                }
+                match read_chunks(rest, head.end, mut chunk_at, mut h.chunks) {
+                    .More => {
+                        used = 0
+                        h.flags[slot] = h.flags[slot] | PARTIAL
+                        h.partial.insert(slot, Partial { at: chunk_at, body: std.mem.replace(mut h.chunks, std.bytes.Bytes.new()) })
+                    }
+                    .Bad(status) => {
+                        refuse(mut h, slot, status, mut out)
+                        return rx.len()
+                    }
+                    .Done(end) => used = end
+                }
+            } else if rest.len() < used { used = 0 }
+            if used == 0 {
+                if head.expect && (h.flags[slot] & CONTINUED) == 0 {
+                    h.flags[slot] = h.flags[slot] | CONTINUED
+                    out.tx.push_bytes(b"HTTP/1.1 100 Continue\r\n\r\n")
+                }
+                return at
+            }
+            h.flags[slot] = h.flags[slot] & ~CONTINUED
+            let query_at = std.num.min(head.path_end + 1, head.target_end)
+            let req = bloodline.web.Request {
+                method: rest[0..head.method_end]
+                path: if head.path_at < head.path_end { rest[head.path_at..head.path_end] } else { b"/" }
+                query: rest[query_at..head.target_end]
+                head: rest[head.head_at..head.end - 2]
+                body: if head.chunked { h.chunks.view_of() } else { rest[head.end..used] }
+                names: []
+                caught: bloodline.web.Caught.none()
+            }
+            h.reply.clear()
+            at += used
+            if head.upgrade && h.up.wants(req) {
+                if h.up.accept(slot, req, mut h.reply, mut out) {
+                    h.flags[slot] = UPGRADED
+                    if at < rx.len() { at += h.up.received(slot, rx[at..], mut out) }
+                    return at
+                }
+            } else {
+                h.app.handle(req, mut h.reply)
+            }
+            let head_only = req.method.eq(b"HEAD")
+            let after = if head.close { CLOSE } else if head.old { ANNOUNCE } else { KEEP }
+            if h.reply.has_file() {
+                if h.reply.delay_ms > 0 {
+                    out.wakes.push(bloodline.Wake { ms: h.reply.delay_ms, tag: 0 })
+                    out.hold = true
+                    h.reply.delay_ms = 0
+                    h.late_files.insert(slot, LateFile { reply: std.mem.replace(mut h.reply, bloodline.web.Reply.new()), after })
+                    return at
+                }
+                h.file_head_only = head_only
+                h.file_after = after
+                out.file = h.reply.take_file()
+                return at
+            }
+            if !finish(mut h, slot, head_only, after, mut out) { return if head.close { rx.len() } else { at } }
+        }
+        at
+    }
+
+    fn loaded(mut h: Http1<A, U>, slot: u64, file: bloodline.File, mut out: bloodline.Out) {
+        if file.from > 0 {
+            if !file.found {
+                // The file changed under an answer half sent. Ending it short is the only way to say so.
+                close(mut h, slot, mut out)
+                return
+            }
+            out.tx.push_bytes(file.body)
+            send_on(mut h, slot, file, mut out)
+            return
+        }
+        if !h.reply.with_file(file) {
+            let _ = finish(mut h, slot, h.file_head_only, h.file_after, mut out)
+            return
+        }
+        push_reply(mut out.tx, h.reply, file.body, file.len, h.file_head_only, h.file_after, out.date)
+        if h.file_after == CLOSE { h.flags[slot] = h.flags[slot] | CLOSE_AFTER }
+        if !h.file_head_only { send_on(mut h, slot, file, mut out) } else if h.file_after == CLOSE { close(mut h, slot, mut out) }
+    }
+
+    fn woke(mut h: Http1<A, U>, slot: u64, _tag: u64, mut out: bloodline.Out) {
+        if h.late_files.len() > 0 {
+            if h.late_files.remove(slot) is .Some(l) {
+                h.reply = l.reply
+                h.file_after = l.after
+                out.file = h.reply.take_file()
+                let .Some(ask) = out.file else { return }
+                h.file_head_only = ask.head_only
+                return
+            }
+        }
+        if h.held.remove(slot) is .Some(late) { out.tx.push_bytes(late) }
+        if (h.flags[slot] & CLOSE_AFTER) != 0 {
+            h.flags[slot] = h.flags[slot] | DONE
+            out.close = true
+        }
+    }
+
+    fn closed(mut h: Http1<A, U>, slot: u64) {
+        if (h.flags[slot] & UPGRADED) != 0 { h.up.closed(slot) }
+        if (h.flags[slot] & PARTIAL) != 0 { let _ = h.partial.remove(slot) }
+        if h.sending.len() > 0 { let _ = h.sending.remove(slot) }
+        if h.late_files.len() > 0 { let _ = h.late_files.remove(slot) }
+        if h.held.len() > 0 { let _ = h.held.remove(slot) }
+        h.flags[slot] = 0
+    }
+}

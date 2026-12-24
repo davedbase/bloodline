@@ -1,0 +1,46 @@
+namespace bloodline
+
+test "timers fire at their millisecond and not before" {
+    let w = Wheel.new(1000)
+    let fired: Vec<Timer> = []
+    w.add(Timer { slot: 1, gen: 0, due_ms: 1010 })
+    w.add(Timer { slot: 2, gen: 0, due_ms: 1005 })
+    assert w.next_in() == .Some(5)
+    w.advance(1004, mut fired)
+    assert fired.len() == 0
+    w.advance(1009, mut fired)
+    assert fired.len() == 1 && fired[0].slot == 2
+    w.advance(1010, mut fired)
+    assert fired.len() == 2 && w.next_in() is .None
+}
+
+test "a timer beyond the wheel waits its full time" {
+    let w = Wheel.new(0)
+    let fired: Vec<Timer> = []
+    w.add(Timer { slot: 7, gen: 0, due_ms: 5000 })
+    let t: u64 = 0
+    while t < 4999 {
+        t += 1
+        w.advance(t, mut fired)
+    }
+    assert fired.len() == 0
+    w.advance(5000, mut fired)
+    assert fired.len() == 1
+}
+
+test "no timer is lost or early however time moves" (seed: u64, mut random: std.Tape) {
+    let w = Wheel.new(0)
+    let fired: Vec<Timer> = []
+    let now: u64 = 0
+    let n = random.pick(20) + 1
+    for i in 0..n { w.add(Timer { slot: i.to_u32(), gen: 0, due_ms: random.pick(3000) + 1 }) }
+    let seen: u64 = 0
+    while w.next_in() is .Some(_) {
+        now += random.pick(1500) + 1
+        w.advance(now, mut fired)
+        for t in fired { assert t.due_ms <= now }
+        seen += fired.len()
+        fired.clear()
+    }
+    assert seen == n
+}

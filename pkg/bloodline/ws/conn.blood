@@ -1,0 +1,185 @@
+namespace bloodline.ws
+
+/// What a WebSocket service does with messages.
+pub trait Messages {
+    fn boot(b: bloodline.Boot) -> Self fails { bloodline.BootError }
+    /// Whether to take a connection for this path.
+    fn wants(m: Self, path: [u8]) -> bool
+    /// One whole message; answer with `push_frame` on `tx`.
+    fn message(mut m: Self, slot: u64, opcode: u8, payload: [u8], mut tx: std.bytes.Bytes)
+    fn closed(mut m: Self, slot: u64)
+}
+
+/// A message arriving in fragments.
+priv struct Partial { priv opcode: u8, priv data: std.bytes.Bytes }
+
+/// RFC 6455 over an HTTP/1.1 upgrade.
+pub struct WebSocket<M> {
+    pub app: M
+    priv scratch: std.bytes.Bytes
+    priv partial: Map<u64, Partial>
+}
+
+priv fn close_with(mut out: bloodline.Out, code: u16) {
+    let body: [u8; 2] = [(code >> 8).to_u8(), code.to_u8()]
+    push_frame(mut out.tx, 8, body)
+    out.close = true
+    out.linger = true
+}
+
+/// Whether RFC 6455 and its registry let a peer send this close code.
+priv fn may_send(code: u16) -> bool {
+    (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+}
+
+/// Copies `src` into `into`, removing the client's mask eight bytes at a time.
+priv fn unmask(src: [u8], key: [u8], mut into: std.bytes.Bytes) {
+    into.clear()
+    into.push_bytes(src)
+    let k: u64 = 0
+    for i in 0..8 { k = k | (key[i & 3].to_u64() << (i * 8)) }
+    let n = src.len()
+    let at: u64 = 0
+    while at + 8 <= n {
+        let w = std.bytes.load_u64_le(src, at) ^ k
+        into.put_u64_le(at, w)
+        at += 8
+    }
+    while at < n {
+        into.set(at, src[at] ^ key[at & 3])
+        at += 1
+    }
+}
+
+impl<M: Messages> bloodline.h1.Upgrade for WebSocket<M> {
+    fn boot(b: bloodline.Boot) -> WebSocket<M> fails { bloodline.BootError } {
+        WebSocket<M> { app: M.boot(b)?, scratch: std.bytes.Bytes.new(), partial: Map.new() }
+    }
+
+    fn wants(_w: WebSocket<M>, req: bloodline.web.Request) -> bool {
+        bloodline.h1.has_word(req.header(b"upgrade") ?? b"", b"websocket")
+    }
+
+    fn accept(mut w: WebSocket<M>, _slot: u64, req: bloodline.web.Request, mut reply: bloodline.web.Reply, mut out: bloodline.Out) -> bool {
+        if !w.app.wants(req.path) {
+            reply.fail(404)
+            return false
+        }
+        let asked = bloodline.h1.has_word(req.header(b"upgrade") ?? b"", b"websocket")
+            && bloodline.h1.has_word(req.header(b"connection") ?? b"", b"upgrade")
+        if !asked || !req.method.eq(b"GET") {
+            reply.fail(400)
+            return false
+        }
+        if !(req.header(b"sec-websocket-version") ?? b"").eq(b"13") {
+            reply.fail(426)
+            return false
+        }
+        let accept = http.websocket_accept_key(std.bytes.to_str(req.header(b"sec-websocket-key") ?? b"") ?? "")
+        if accept.len() == 0 {
+            reply.fail(400)
+            return false
+        }
+        out.tx.push_bytes(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+        out.tx.push_str(accept)
+        out.tx.push_bytes(b"\r\n\r\n")
+        true
+    }
+
+    fn received(mut w: WebSocket<M>, slot: u64, rx: [u8], mut out: bloodline.Out) -> u64 {
+        let at: u64 = 0
+        while !out.close && rx.len() - at >= 2 && out.tx.len() < bloodline.TURN_MAX {
+            let b0 = rx[at]
+            let b1 = rx[at + 1]
+            let opcode = b0 & 0x0f
+            let fin = (b0 & 0x80) != 0
+            // Clients must mask, and no extension is ever negotiated.
+            if (b1 & 0x80) == 0 || (b0 & 0x70) != 0 {
+                close_with(mut out, 1002)
+                return rx.len()
+            }
+            let len = (b1 & 0x7f).to_u64()
+            let head: u64 = 2
+            if len == 126 {
+                if rx.len() - at < 4 { return at }
+                len = std.bytes.load_u16_be(rx, at + 2).to_u64()
+                head = 4
+            } else if len == 127 {
+                if rx.len() - at < 10 { return at }
+                len = std.bytes.load_u64_be(rx, at + 2)
+                head = 10
+            }
+            if len > MESSAGE_MAX {
+                close_with(mut out, 1009)
+                return rx.len()
+            }
+            if opcode >= 8 && (!fin || len > 125) {
+                close_with(mut out, 1002)
+                return rx.len()
+            }
+            let body = at + head + 4
+            if rx.len() < body + len { return at }
+            unmask(rx[body..body + len], rx[body - 4..body], mut w.scratch)
+            at = body + len
+            let open = w.partial.len() > 0 && w.partial.contains(slot)
+            match opcode {
+                0 => {
+                    if !open {
+                        close_with(mut out, 1002)
+                        return rx.len()
+                    }
+                    let .Some(p) = w.partial.remove(slot) else { return rx.len() }
+                    if p.data.len() + len > MESSAGE_MAX {
+                        close_with(mut out, 1009)
+                        return rx.len()
+                    }
+                    p.data.push_bytes(w.scratch)
+                    if !fin {
+                        w.partial.insert(slot, move p)
+                        continue
+                    }
+                    if p.opcode == 1 && !std.bytes.is_valid_utf8(p.data) {
+                        close_with(mut out, 1007)
+                        return rx.len()
+                    }
+                    w.app.message(slot, p.opcode, p.data, mut out.tx)
+                }
+                1 | 2 => {
+                    if open {
+                        close_with(mut out, 1002)
+                        return rx.len()
+                    }
+                    if !fin {
+                        w.partial.insert(slot, Partial { opcode, data: w.scratch.clone() })
+                        continue
+                    }
+                    if opcode == 1 && !std.bytes.is_valid_utf8(w.scratch) {
+                        close_with(mut out, 1007)
+                        return rx.len()
+                    }
+                    w.app.message(slot, opcode, w.scratch, mut out.tx)
+                }
+                8 => {
+                    let ok = len == 0 || (len >= 2 && may_send(std.bytes.load_u16_be(w.scratch.view_of(), 0)) && std.bytes.is_valid_utf8(w.scratch.view_range(2, len)))
+                    if !ok { close_with(mut out, 1002) } else {
+                        push_frame(mut out.tx, 8, w.scratch)
+                        out.close = true
+                    }
+                    return rx.len()
+                }
+                9 => push_frame(mut out.tx, 10, w.scratch)
+                10 => {}
+                _ => {
+                    close_with(mut out, 1002)
+                    return rx.len()
+                }
+            }
+        }
+        at
+    }
+
+    fn closed(mut w: WebSocket<M>, slot: u64) {
+        if w.partial.len() > 0 { let _ = w.partial.remove(slot) }
+        w.app.closed(slot)
+    }
+}

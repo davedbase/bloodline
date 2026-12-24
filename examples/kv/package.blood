@@ -1,0 +1,8 @@
+/// A protocol of our own: a small key-value store over TCP.
+Package {
+    name: "kv"
+    entry: "kv.main"
+    deps: [
+        Dep { name: "bloodline", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

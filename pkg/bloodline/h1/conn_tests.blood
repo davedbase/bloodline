@@ -1,0 +1,74 @@
+namespace bloodline.h1
+
+priv struct Sum {}
+impl bloodline.web.App for Sum {
+    fn boot(_b: bloodline.Boot) -> Sum fails { bloodline.BootError } { Sum {} }
+    fn handle(mut _s: Sum, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+        if req.path.eq(b"/late") { reply.delay_ms = 5 }
+        reply.body.push_bytes(req.path)
+        reply.body.push_byte('|')
+        reply.body.push_bytes(req.body)
+    }
+}
+
+/// Feeds `wire` in the given pieces, keeping what is not consumed, the way a driver does.
+priv fn play(wire: [u8], cut: u64) -> (str, bool) fails { bloodline.BootError } {
+    let h: Http1<Sum, NoUpgrade> = Http1.boot(bloodline.Boot { worker: 0, seed: [0; 32], values: Map.new() })?
+    let out = bloodline.Out.new()
+    h.opened(0, 0, mut out)
+    let held = std.bytes.Bytes.new()
+    held.push_bytes(wire[..cut])
+    let used = h.received(0, held, mut out)
+    held.consume(used)
+    held.push_bytes(wire[cut..])
+    if !out.close { let _ = h.received(0, held, mut out) }
+    (out.tx.to_str() ?? "", out.close)
+}
+
+const TWO: str = "POST /a HTTP/1.1\r\nhost: x\r\ncontent-length: 3\r\n\r\nabcPOST /b?q=1 HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n1;x=y\r\n!\r\n0\r\n\r\n"
+
+test "a request split at any byte gets the same answers" {
+    let (whole, _) = play(TWO, 0)?
+    assert whole.contains("\r\n\r\n/a|abcHTTP/1.1 200") && whole.ends_with("/b|hi!")
+    for cut in 1..TWO.len() {
+        let (got, closed) = play(TWO, cut)?
+        assert got == whole && !closed
+    }
+}
+
+priv fn status_of(wire: str) -> str fails { bloodline.BootError } {
+    let (got, _) = play(wire, 0)?
+    let code: view str = got[9..12]
+    code.to_owned()
+}
+
+test "requests two servers could frame differently are refused" {
+    assert status_of("POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n")? == "400"
+    assert status_of("POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 1\r\ncontent-length: 2\r\n\r\nab")? == "400"
+    assert status_of("POST / HTTP/1.1\r\nhost: x\r\ncontent-length: +1\r\n\r\na")? == "400"
+    assert status_of("GET /aaaaaaaa HTTP/1.1\nhost: x\n\n")? == "400"
+    assert status_of("GET / HTTP/1.1\r\nhost : x\r\n\r\n")? == "400"
+    assert status_of("GET / HTTP/1.1\r\nhost: x\r\n folded: y\r\n\r\n")? == "400"
+    assert status_of("GET / HTTP/1.1\r\na: b\r\n\r\n")? == "400"
+    assert status_of("GET / HTTP/2.0\r\nhost: x\r\n\r\n")? == "505"
+}
+
+test "a delayed answer goes out before the request behind it" {
+    let h: Http1<Sum, NoUpgrade> = Http1.boot(bloodline.Boot { worker: 0, seed: [0; 32], values: Map.new() })?
+    let out = bloodline.Out.new()
+    h.opened(0, 0, mut out)
+    let wire: str = "GET /late HTTP/1.1\r\nhost: x\r\n\r\nGET /b HTTP/1.1\r\nhost: x\r\n\r\n"
+    let used = h.received(0, wire, mut out)
+    assert out.tx.len() == 0 && out.hold && out.wakes.len() == 1 && out.wakes[0].ms == 5 && used < wire.len()
+    h.woke(0, 0, mut out)
+    assert (out.tx.to_str() ?? "").ends_with("/late|")
+}
+
+test "any bytes at all leave the parser standing" (seed: u64, mut random: std.Tape) {
+    let wire = std.bytes.Bytes.new()
+    let alphabet: str = "GET /? HTTP/1.1\r\n\r\nhost: xcontent-length: 9 0;,\n\r"
+    for _ in 0..random.pick(200) { wire.push_byte(alphabet.byte(random.pick(alphabet.len()))) }
+    let cut = random.pick(wire.len() + 1)
+    let _ = play(wire, cut)?
+    assert true
+}

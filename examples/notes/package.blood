@@ -1,0 +1,9 @@
+/// A fuller service: TLS, HTTP/1.1, HTTP/2, WebSocket, forms and a middleware.
+Package {
+    name: "notes"
+    entry: "notes.main"
+    deps: [
+        Dep { name: "bloodline", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodline.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

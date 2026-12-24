@@ -1,0 +1,7 @@
+/// `bloodline`: composable network services. Protocols are byte-in, byte-out state machines that
+/// never see a socket; the driver moves the bytes, encrypts them and reads files.
+Package {
+    name: "bloodline"
+    version: "0.1.0"
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

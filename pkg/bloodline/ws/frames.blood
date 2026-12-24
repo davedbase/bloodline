@@ -1,0 +1,20 @@
+namespace bloodline.ws
+
+/// Largest message accepted, whole or in fragments.
+pub const MESSAGE_MAX: u64 = 16_777_216
+
+/// Appends an unmasked server frame.
+pub fn push_frame(mut tx: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    let n = payload.len()
+    tx.push_byte(0x80 | opcode)
+    if n < 126 {
+        tx.push_byte(n.to_u8())
+    } else if n < 65536 {
+        tx.push_byte(126)
+        tx.push_u16_be(n.to_u16())
+    } else {
+        tx.push_byte(127)
+        tx.push_u64_be(n)
+    }
+    tx.push_bytes(payload)
+}
