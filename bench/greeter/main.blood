@@ -1,0 +1,51 @@
+/// On opening it asks for a file and, for 300 ms, for no input. It answers each step with a line, and
+/// the file's names the connection it was asked for on.
+namespace greeter
+
+pub struct Greeter { priv banner: str }
+
+impl bloodline.Protocol for Greeter {
+    fn boot(b: bloodline.Boot) -> Greeter fails { bloodline.BootError } { Greeter { banner: b.values.lookup_str("banner") ?? "" } }
+    fn alpn(_port: u64) -> Vec<str> { [] }
+    fn opened(mut g: Greeter, slot: u64, _port: u64, mut out: bloodline.Out) {
+        out.file = .Some(bloodline.FileAsk { path: g.banner.clone(), tag: slot })
+        out.wakes.push(bloodline.Wake { ms: 300, tag: 0 })
+        out.hold = true
+    }
+    fn loaded(mut _g: Greeter, slot: u64, file: bloodline.File, mut out: bloodline.Out) {
+        out.tx.push_str(if file.tag == slot { "mine " } else { "another's " })
+        out.tx.push_bytes(file.body)
+    }
+    fn received(mut _g: Greeter, _slot: u64, rx: [u8], mut out: bloodline.Out) -> u64 {
+        if rx.len() > 0 {
+            out.tx.push_str("got ")
+            out.tx.push_bytes(rx)
+        }
+        rx.len()
+    }
+    fn woke(mut _g: Greeter, _slot: u64, _tag: u64, mut out: bloodline.Out) { out.tx.push_str("woke\n") }
+    fn closed(mut _g: Greeter, _slot: u64) {}
+    fn stop(move _g: Greeter) {}
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { std.tasks.PoolTasks } {
+        let certs = std.sys.Env.var("CERTS") ?? "/certs"
+        let values: Map<str, str> = Map.new()
+        values.insert("banner", std.sys.Env.var("BANNER") ?? "")
+        let cfg = bloodline.ServeConfig {
+            listeners: [bloodline.Listen { port: 3020 }, bloodline.Listen { port: 3021, tls: true }]
+            cert_pem: std.sys.Fs.read_text("$certs/server.crt") ?? ""
+            key_pem: std.sys.Fs.read_text("$certs/server.key") ?? ""
+            values: move values
+        }
+        let stop = std.sync.Atomic.new(false)
+        try {
+            bloodline.serve<Greeter, bloodline.tls.Tls13>(1, cfg, stop)?
+            0
+        } catch { std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("greeter: $kind $path")
+            1
+        } }
+    }
+}

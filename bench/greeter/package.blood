@@ -1,0 +1,9 @@
+/// For `bench/greeter.py`: a protocol that has all its wishes the moment a connection opens.
+Package {
+    name: "greeter"
+    entry: "greeter.main"
+    deps: [
+        Dep { name: "bloodline", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodline.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

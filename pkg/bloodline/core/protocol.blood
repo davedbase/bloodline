@@ -4,6 +4,7 @@ namespace bloodline
 /// consuming once `out.tx` holds this much; the driver offers it the rest when that has been sent.
 pub const TURN_MAX: u64 = 262144
 
+/// A timer: `woke` is called with `tag` once `ms` have passed since the turn that asked, never sooner.
 @derive(Copy)
 pub struct Wake { pub ms: u64, pub tag: u64 }
 

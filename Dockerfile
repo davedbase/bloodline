@@ -14,6 +14,7 @@ COPY pkg/tls13/package.blood pkg/tls13/
 COPY pkg/tlscore/package.blood pkg/tlscore/
 COPY arena/package.blood arena/
 COPY examples ./examples
+COPY bench/greeter ./bench/greeter
 RUN blood pkg fetch
 COPY pkg ./pkg
 COPY arena ./arena

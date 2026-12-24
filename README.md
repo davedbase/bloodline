@@ -30,7 +30,7 @@ Requests per second against [ntex](https://github.com/ntex-rs/ntex) and [cinatra
 | `json` | parse, rearrange and write JSON | 50.6k | 37.1k | **63.6k** |
 | `json-comp` | JSON, gzipped per request | 158k ¹ | **167k** | 160k |
 | `json-tls` | JSON over TLS | **430k** | 369k | 410k |
-| `async` | 4,096 connections, delayed answers | 293k | 301k | **315k** |
+| `async` | 4,096 connections, delayed answers | – ² | 301k | 315k |
 | `echo-ws` | WebSocket echo | **1.33M** | 1.31M | 1.06M |
 | `echo-ws-pipeline` | WebSocket echo, 16 at a time | **19.9M** | 19.0M | 10.6M |
 | `echo-ws-limited` | 10 messages per connection | **952k** | 898k | 701k |
@@ -41,7 +41,9 @@ Requests per second against [ntex](https://github.com/ntex-rs/ntex) and [cinatra
 
 ¹ The arena scores this one on size too. Bloodline's answers average 1,489 bytes, against 1,927 for ntex and 1,593 for cinatra, which puts it ahead by the arena's formula.
 
-**Where bloodline is behind:** `json`, by a fifth to cinatra, and `async`, by 3% to ntex and 7% to cinatra. In plain speed it is also 5% behind ntex on `json-comp`.
+² To be measured again. The earlier figure came from a build that could answer up to a millisecond too soon.
+
+**Where bloodline is behind:** `json`, by a fifth to cinatra. In plain speed it is also 5% behind ntex on `json-comp`.
 
 <details>
 <summary>How these were measured, and what they do not show</summary>
@@ -160,7 +162,7 @@ In a pattern, `{name}` matches one segment and a final `{name*}` matches the res
 | `reply.header("cache-control", b"no-store")` | fails rather than let a value end its line |
 | `reply.file(req, "public", path)` | a static file, never from outside the directory |
 | `reply.fail(404)` | a status with its reason |
-| `reply.delay_ms = 50` | answer later, without holding up a thread |
+| `reply.delay_ms = 50` | answer later, never sooner than asked, without holding up a thread |
 
 A handler that reads a body and answers 201:
 
@@ -382,6 +384,7 @@ Give the listener `tls: true` and it runs over TLS unchanged, offering the names
 | `blood check` and `blood test` | types, ownership and unit tests |
 | `python3 bench/smoke.py` | end-to-end checks against a running server |
 | `python3 bench/limits.py <binary>` | running out of descriptors, and downloads longer than the idle limit |
+| `python3 bench/greeter.py <binary>` | what a protocol may ask for as a connection opens; build `greeter.main` for it |
 | `bench/conform.sh <image>` | h2spec and Autobahn |
 | `bench/compare.sh "<images>" "<profiles>"` | the benchmarks above |
 

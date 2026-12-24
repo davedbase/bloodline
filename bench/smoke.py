@@ -3,7 +3,7 @@
 STATIC names the directory the server serves, writable here; without it the file checks are skipped. PID is the server's, for the
 memory checks.
 Needs only the standard library, plus curl with HTTP/2."""
-import base64, gzip, hashlib, json, os, random, socket, ssl, struct, subprocess, sys, time
+import base64, gzip, hashlib, json, os, random, select, socket, ssl, struct, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
@@ -62,11 +62,39 @@ def delayed_in_order(tls):
     s.sendall(b"GET /delay/40 HTTP/1.1\r\nHost: x\r\n\r\n"); time.sleep(.01); s.sendall(GET)
     assert [r.response()[2] for _ in range(2)] == [b"40", b"55"]
 
+def never_early():
+    """While other traffic keeps waking the server: a loop that sleeps through hides a rounded-down wait."""
+    end = time.time() + 1.2
+    def noise():
+        s = dial(False)
+        while time.time() < end: s.sendall(GET); s.recv(4096)
+    busy = [threading.Thread(target=noise) for _ in range(3)]
+    for t in busy: t.start()
+    s, took = dial(False), []
+    while time.time() < end:
+        t = time.perf_counter(); s.sendall(b"GET /delay/10 HTTP/1.1\r\nHost: x\r\n\r\n"); s.recv(4096)
+        took.append(time.perf_counter() - t)
+    for t in busy: t.join()
+    assert len(took) > 20 and min(took) >= .01, f"{sum(t < .01 for t in took)} of {len(took)} early, by up to {(.01 - min(took)) * 1000:.2f} ms"
+
 def big_echo(tls):
-    data = os.urandom(8 << 20); s = dial(tls); r = Reader(s)
-    with ThreadPoolExecutor(1) as ex:
-        f = ex.submit(s.sendall, b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
-        assert r.response()[2] == data; f.result()
+    # Both ways at once, and from one thread: Python's TLS sockets are not safe to share between two.
+    data = os.urandom(8 << 20); s = dial(tls); s.setblocking(False); end = time.time() + 10
+    wire = memoryview(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(data) + data); got = bytearray(); at = 0; size = None
+    while size is None or len(got) < size:
+        assert time.time() < end, f"stuck: sent {at} of {len(wire)}, received {len(got)}"
+        moved = False
+        if at < len(wire):
+            try: at += s.send(wire[at:at + 65536]); moved = True
+            except (BlockingIOError, ssl.SSLWantWriteError, ssl.SSLWantReadError): pass
+        try:
+            d = s.recv(262144); moved = True
+            if not d: raise EOFError(bytes(got[:80]))
+            got += d
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError): pass
+        if size is None and b"\r\n\r\n" in got: size = got.index(b"\r\n\r\n") + 4 + len(data)
+        if not moved: select.select([s], [s] if at < len(wire) else [], [], .05)
+    assert at == len(wire) and got.startswith(b"HTTP/1.1 200") and got[size - len(data):] == data and len(got) == size
 
 def refuses(tls):
     bad = {b"GET / HTTP/1.1\r\n\r\n": 400, b"GET / HTTP/1.1\nHost: x\n\n": 400, b"GET / HTTP/1.1\r\nHost : x\r\n\r\n": 400,
@@ -429,7 +457,7 @@ def unreadable(tls):
 
 failed = 0
 CASES = [(f"{f.__name__}{' tls' if t else ''}", f, (t,)) for f in (basics, split, pipeline, delayed_in_order, big_echo, refuses, slow_chunked, json_routes, files, half_closed, framing, greedy, curl_h2, h2_updates, h2_stalled, h2_full, unreadable) for t in (False, True)]
-for name, f, a in CASES + [("big_files", big_files, ()), ("tls_edges", tls_edges, ()), ("h2_half_closed", h2_half_closed, ()), ("close_whole", close_whole, ()), ("reset_burst", reset_burst, ()), ("websocket", websocket, ())]:
+for name, f, a in CASES + [("never_early", never_early, ()), ("big_files", big_files, ()), ("tls_edges", tls_edges, ()), ("h2_half_closed", h2_half_closed, ()), ("close_whole", close_whole, ()), ("reset_burst", reset_burst, ()), ("websocket", websocket, ())]:
     try: note = f(*a) or ""; print("pass", name, note)
     except Exception as e: failed += 1; print("FAIL", name, type(e).__name__, str(e)[:300])
 print("failed:", failed); sys.exit(failed > 0)

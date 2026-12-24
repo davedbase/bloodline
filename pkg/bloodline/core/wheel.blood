@@ -1,66 +1,144 @@
 namespace bloodline
 
-priv const WHEEL_SLOTS: u64 = 1024
-priv const WHEEL_MASK: u64 = 1023
+/// A tick is 2^16 ns, about 66 µs: fine enough that waiting for the next one is lost in the noise.
+priv const TICK_BITS: u64 = 16
+/// About 268 ms of ticks.
+priv const WHEEL_SLOTS: u64 = 4096
+priv const WHEEL_MASK: u64 = 4095
+priv const NONE: u32 = 0xffff_ffff
+/// Some 31 years. Longer waits are cut to this, which keeps the arithmetic from overflowing.
+priv const WAIT_MAX_MS: u64 = 1_000_000_000_000
 
 @derive(Copy)
-pub struct Timer { pub slot: u32, pub gen: u32, pub due_ms: u64, pub tag: u64 = 0 }
+pub struct Timer { pub slot: u32, pub gen: u32, pub due_ns: u64, pub tag: u64 = 0 }
 
-/// Timers in one-millisecond buckets: O(1) to add, and a turn looks only at the milliseconds that
-/// have passed. A timer further out than the wheel goes round again.
+@derive(Copy)
+priv struct Node { priv timer: Timer, priv next: u32 }
+
+/// Timers in buckets of one tick: O(1) to add, and a turn looks only at the ticks that have passed. Each
+/// bucket is a list through one shared pool, so the wheel holds as much memory as there were ever timers
+/// at once, however they were spread. Timers further out than the wheel wait in `far`, and come in when
+/// the first of them is half a turn away: a bucket never holds a timer of a later turn, and an idle
+/// worker is not woken for one.
 pub struct Wheel {
-    priv buckets: Vec<Vec<Timer>>
-    priv at_ms: u64
-    priv count: u64 = 0
+    /// First and last node of each bucket.
+    priv heads: Vec<u32>
+    priv tails: Vec<u32>
+    /// A bit for each bucket that holds something.
+    priv busy: [u64; 64] = [0; 64]
+    priv nodes: Vec<Node> = []
+    /// Unused nodes, a list like the buckets.
+    priv spare: u32 = NONE
+    priv at: u64
+    /// Timers in the buckets.
+    priv near: u64 = 0
+    priv far: Vec<Timer> = []
+    /// The tick at which `far` is looked through, if it holds anything.
+    priv far_at: u64 = 0
 }
 
-pub fn Wheel.new(now_ms: u64) -> Wheel {
-    let buckets: Vec<Vec<Timer>> = Vec.with_capacity(WHEEL_SLOTS)
-    for _ in 0..WHEEL_SLOTS { buckets.push([]) }
-    Wheel { buckets, at_ms: now_ms }
+pub fn Wheel.new(now_ns: u64) -> Wheel {
+    let heads: Vec<u32> = Vec.with_capacity(WHEEL_SLOTS)
+    let tails: Vec<u32> = Vec.with_capacity(WHEEL_SLOTS)
+    for _ in 0..WHEEL_SLOTS {
+        heads.push(NONE)
+        tails.push(NONE)
+    }
+    Wheel { heads, tails, at: now_ns >> TICK_BITS }
 }
 
-/// Adds `t`, never earlier than the next tick.
+/// The moment `ms` after `now_ns`.
+pub fn due_after(now_ns: u64, ms: u64) -> u64 { now_ns + std.num.min(ms, WAIT_MAX_MS) * 1_000_000 }
+
+priv fn link(mut w: Wheel, node: u32, tick: u64) {
+    let b = tick & WHEEL_MASK
+    w.nodes[node.to_u64()].next = NONE
+    if w.heads[b] == NONE { w.heads[b] = node } else { w.nodes[w.tails[b].to_u64()].next = node }
+    w.tails[b] = node
+    w.busy[b >> 6] = w.busy[b >> 6] | (1u64 << (b & 63))
+}
+
+/// The tick `due_ns` falls in or, unless it starts one, the next: rounding down would be early.
+@inline
+priv fn tick_of(due_ns: u64) -> u64 { (due_ns + ((1u64 << TICK_BITS) - 1)) >> TICK_BITS }
+
+/// Adds `t`, for the first tick that is not before `due_ns` and has not passed.
 pub fn Wheel.add(mut w: Wheel, t: Timer) {
-    let due = if t.due_ms <= w.at_ms { w.at_ms + 1 } else { t.due_ms }
-    w.buckets[due & WHEEL_MASK].push(Timer { due_ms: due, ..t })
-    w.count += 1
-}
-
-/// Moves every timer due by `now_ms` into `fired`.
-pub fn Wheel.advance(mut w: Wheel, now_ms: u64, mut fired: Vec<Timer>) {
-    if now_ms <= w.at_ms { return }
-    if w.count == 0 {
-        w.at_ms = now_ms
+    let tick = std.num.max(tick_of(t.due_ns), w.at + 1)
+    if tick >= w.at + WHEEL_SLOTS {
+        let look = tick - WHEEL_SLOTS / 2
+        if w.far.len() == 0 || look < w.far_at { w.far_at = look }
+        w.far.push(t)
         return
     }
-    let span = std.num.min(now_ms - w.at_ms, WHEEL_SLOTS)
-    let first = w.at_ms + 1
-    for i in 0..span {
-        let b = (first + i) & WHEEL_MASK
-        let n = w.buckets[b].len()
-        if n == 0 { continue }
-        let kept: u64 = 0
-        for k in 0..n {
-            let t = w.buckets[b][k]
-            if t.due_ms <= now_ms {
-                fired.push(t)
-            } else {
-                w.buckets[b][kept] = t
-                kept += 1
-            }
-        }
-        w.buckets[b].truncate(kept)
-        w.count -= n - kept
+    let node = w.spare
+    if node == NONE {
+        node = w.nodes.len().to_u32()
+        w.nodes.push(Node { timer: t, next: NONE })
+    } else {
+        w.spare = w.nodes[node.to_u64()].next
+        w.nodes[node.to_u64()].timer = t
     }
-    w.at_ms = now_ms
+    link(mut w, node, tick)
+    w.near += 1
 }
 
-/// Milliseconds from the last `advance` to the next occupied bucket.
-pub fn Wheel.next_in(w: Wheel) -> Option<u64> {
-    if w.count == 0 { return .None }
-    for i in 1..=WHEEL_SLOTS {
-        if w.buckets[(w.at_ms + i) & WHEEL_MASK].len() > 0 { return .Some(i) }
+/// Brings in the far timers that fit the wheel now.
+priv fn draw_in(mut w: Wheel) {
+    let waiting = std.mem.replace(mut w.far, [])
+    for t in waiting { w.add(t) }
+}
+
+/// Fires the buckets up to and including tick `to`.
+priv fn turn_to(mut w: Wheel, to: u64, mut fired: Vec<Timer>) {
+    let from = w.at
+    w.at = to
+    if w.near == 0 { return }
+    for i in 1..=std.num.min(to - from, WHEEL_SLOTS) {
+        let b = (from + i) & WHEEL_MASK
+        if (w.busy[b >> 6] >> (b & 63)) & 1 == 0 { continue }
+        let node = w.heads[b]
+        w.heads[b] = NONE
+        w.busy[b >> 6] = w.busy[b >> 6] & ~(1u64 << (b & 63))
+        while node != NONE {
+            let here = w.nodes[node.to_u64()]
+            fired.push(here.timer)
+            w.nodes[node.to_u64()].next = w.spare
+            w.spare = node
+            w.near -= 1
+            node = here.next
+        }
     }
-    .None
+}
+
+/// Moves every timer due by `now_ns` into `fired`, the earlier tick first.
+pub fn Wheel.advance(mut w: Wheel, now_ns: u64, mut fired: Vec<Timer>) {
+    let now = now_ns >> TICK_BITS
+    while w.far.len() > 0 && w.far_at <= now {
+        turn_to(mut w, w.far_at, mut fired)
+        draw_in(mut w)
+    }
+    if now > w.at { turn_to(mut w, now, mut fired) }
+}
+
+/// Nanoseconds from `now_ns` until the wheel wants its next `advance`, if it holds anything.
+pub fn Wheel.next_in(w: Wheel, now_ns: u64) -> Option<u64> {
+    let next: Option<u64> = if w.far.len() > 0 { .Some(w.far_at) } else { .None }
+    if w.near > 0 {
+        let tick = w.at + 1
+        // Ends at the latest where it began, a turn later: something is there.
+        loop {
+            let b = tick & WHEEL_MASK
+            let ahead = w.busy[b >> 6] >> (b & 63)
+            if ahead != 0 {
+                tick += ahead.trailing_zeros()
+                break
+            }
+            tick += 64 - (b & 63)
+        }
+        next = .Some(std.num.min(tick, next ?? tick))
+    }
+    let .Some(tick) = next else { return .None }
+    let at = tick << TICK_BITS
+    .Some(if at > now_ns { at - now_ns } else { 0 })
 }

@@ -26,6 +26,7 @@ pub struct ServeConfig {
 
 priv const LISTENER: u64 = 1u64 << 63
 priv const SWEEP_MS: u64 = 1000
+priv const SWEEP_NS: u64 = 1_000_000_000
 /// Most files one connection is given in a turn.
 priv const FILES_MAX: u64 = 256
 /// Ciphertext gathered before it is sent.
@@ -248,10 +249,12 @@ priv fn send_sealed<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, 
 /// Sends what the turn wrote. What the kernel does not take moves to the peer's outbox, and the
 /// peer is not read again until it has drained. Returns whether the peer is still open.
 @inline
-priv fn settle<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn settle<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if l.out.wakes.len() > 0 {
+        // The clock as it is now: `now_ms` is from before this batch, and would end the wait early.
+        let now = std.sys.Clock.now()
         for w in l.out.wakes {
-            l.wheel.add(Timer { slot: slot.to_u32(), gen: l.peers[slot].gen, due_ms: l.now_ms + w.ms, tag: w.tag })
+            l.wheel.add(Timer { slot: slot.to_u32(), gen: l.peers[slot].gen, due_ns: due_after(now, w.ms), tag: w.tag })
         }
         l.peers[slot].timers += l.out.wakes.len().to_u32()
         l.out.wakes.clear()
@@ -335,7 +338,7 @@ priv fn pump<P: Protocol + ?Discard>(mut proto: P, mut out: Out, mut files: File
 }
 
 /// Gives the peer a turn with what its inbox holds.
-priv fn feed_inbox<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn feed_inbox<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     if l.peers[slot].inbox.len() > 0 || l.peers[slot].again {
         l.peers[slot].again = false
         let held = std.mem.replace(mut l.peers[slot].inbox, std.bytes.Bytes.new())
@@ -363,8 +366,24 @@ priv fn on_end<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, s
     rest(mut l, slot)
 }
 
+/// Reads the file asked for outside `received`, which is the peer's next call.
+priv fn load_asked<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Fs } {
+    let .Some(ask) = std.mem.replace(mut l.out.file, .None) else { return }
+    l.files.next_turn()
+    l.proto.loaded(slot, l.files.load(ask), mut l.out)
+    l.peers[slot].again = true
+}
+
+/// Tells the protocol of a new peer. What it asks for counts at once: input may already be here.
+priv fn open_peer<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Fs } {
+    l.peers[slot].opened = true
+    l.proto.opened(slot, l.peers[slot].port.to_u64(), mut l.out)
+    load_asked(mut l, slot)
+    if l.out.hold { l.peers[slot].parked = true }
+}
+
 /// Reads ciphertext and offers what it holds.
-priv fn on_sealed<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn on_sealed<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     l.rx.clear()
     match read_fd(l.peers[slot].fd, mut l.rx, l.read_max) {
         .Some(_) => {}
@@ -379,7 +398,6 @@ priv fn on_sealed<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>
         }
     }
     l.peers[slot].seen_s = (l.now_ms / 1000).to_u32()
-    let port = l.peers[slot].port.to_u64()
     l.plain.clear()
     let f = l.crypt.feed(l.peers[slot].tls - 1, mut l.rx, mut l.plain, mut l.sealed)
     if f.failed {
@@ -390,12 +408,9 @@ priv fn on_sealed<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>
         let _ = settle(mut l, slot)
         return
     }
-    if f.ready && !l.peers[slot].opened {
-        l.peers[slot].opened = true
-        l.proto.opened(slot, port, mut l.out)
-    }
+    if f.ready && !l.peers[slot].opened { open_peer(mut l, slot) }
     if f.ended { l.peers[slot].ended = true }
-    if must_wait(l, slot) {
+    if must_wait(l, slot) || l.out.close {
         l.peers[slot].inbox.push_bytes(l.plain)
         if settle(mut l, slot) { rest(mut l, slot) }
         return
@@ -413,7 +428,7 @@ priv fn on_sealed<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>
 }
 
 @inline
-priv fn on_readable<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn on_readable<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     if l.peers[slot].drain_until_s != 0 {
         drain(mut l, slot)
         return
@@ -459,7 +474,7 @@ priv fn on_readable<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, 
     if settle(mut l, slot) { rest(mut l, slot) }
 }
 
-priv fn on_writable<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn on_writable<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     let sent: u64 = 0
     while sent < l.peers[slot].outbox.len() {
         match write_fd(l.peers[slot].fd, l.peers[slot].outbox, sent) {
@@ -483,7 +498,7 @@ priv fn on_writable<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, 
     if l.peers[slot].parked { rest(mut l, slot) } else { feed_inbox(mut l, slot) }
 }
 
-priv fn on_timer<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, t: Timer) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn on_timer<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, t: Timer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     let slot = t.slot.to_u64()
     if l.peers[slot].gen != t.gen || l.peers[slot].fd < 0 { return }
     l.peers[slot].timers -= 1
@@ -491,11 +506,7 @@ priv fn on_timer<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>,
     l.peers[slot].parked = false
     l.peers[slot].seen_s = (l.now_ms / 1000).to_u32()
     l.proto.woke(slot, t.tag, mut l.out)
-    if std.mem.replace(mut l.out.file, .None) is .Some(ask) {
-        l.files.next_turn()
-        l.proto.loaded(slot, l.files.load(ask), mut l.out)
-        l.peers[slot].again = true
-    }
+    load_asked(mut l, slot)
     if l.peers[slot].inbox.len() > 0 { l.peers[slot].again = true }
     if !settle(mut l, slot) || l.peers[slot].watch == .Write { return }
     if l.peers[slot].parked { rest(mut l, slot) } else { feed_inbox(mut l, slot) }
@@ -508,7 +519,7 @@ priv fn fresh_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
     .Some(seed)
 }
 
-priv fn accept_ready<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, listener: std.os.Fd, port: u64) needs { std.sys.Random, std.sys.Net, std.sys.Poll } {
+priv fn accept_ready<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, listener: std.os.Fd, port: u64) needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     // Bounded, so a flood of connections cannot starve the ones already open.
     for _ in 0..256 {
         let raw = try { std.os.into_raw(std.sys.Net.accept_nonblocking(listener)?) } catch {
@@ -551,9 +562,8 @@ priv fn accept_ready<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P,
             l.peers[slot].tls = l.crypt.open(port, seed) + 1
         }
         if l.peers[slot].tls == 0 {
-            l.peers[slot].opened = true
-            l.proto.opened(slot, port, mut l.out)
-            let _ = settle(mut l, slot)
+            open_peer(mut l, slot)
+            if settle(mut l, slot) { rest(mut l, slot) }
         }
     }
 }
@@ -587,8 +597,8 @@ priv fn run_loop<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>,
     let turns: Vec<std.sys.Token> = []
     let next_sweep = l.now_ms + SWEEP_MS
     while !stop.load(.Relaxed) {
-        let wait_ms = if l.more.len() > 0 { 0 } else { std.num.min(l.wheel.next_in() ?? SWEEP_MS, SWEEP_MS) }
-        let _ = std.sys.Poll.wait(mut l.poll, mut ready, .Some(wait_ms * 1_000_000))?
+        let wait_ns = if l.more.len() > 0 { 0 } else { std.num.min(l.wheel.next_in(std.sys.Clock.now()) ?? SWEEP_NS, SWEEP_NS) }
+        let _ = std.sys.Poll.wait(mut l.poll, mut ready, .Some(wait_ns))?
         tick_clock(mut l)
         for i in 0..ready.len() {
             let ev = ready[i]
@@ -617,7 +627,7 @@ priv fn run_loop<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>,
             }
             turns.clear()
         }
-        l.wheel.advance(l.now_ms, mut fired)
+        l.wheel.advance(std.sys.Clock.now(), mut fired)
         for t in fired { on_timer(mut l, t) }
         fired.clear()
         if l.now_ms >= next_sweep {
@@ -672,7 +682,7 @@ pub fn serve_worker<P: Protocol + ?Discard, C: Crypt + ?Discard>(worker: u64, se
         poll: move poll
         peers: []
         free: []
-        wheel: Wheel.new(std.sys.Clock.now() / 1_000_000)
+        wheel: Wheel.new(std.sys.Clock.now())
         rx: std.bytes.Bytes.with_capacity(cfg.read_max)
         out: Out.new()
         now_ms: 0

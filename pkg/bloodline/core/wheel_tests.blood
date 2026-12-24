@@ -1,46 +1,113 @@
 namespace bloodline
 
-test "timers fire at their millisecond and not before" {
-    let w = Wheel.new(1000)
+priv const MS: u64 = 1_000_000
+/// The longest a timer may be kept past its moment by the size of a tick.
+priv const TICK_NS: u64 = 65536
+
+test "a timer fires at its moment and not before" {
+    let w = Wheel.new(1000 * MS)
     let fired: Vec<Timer> = []
-    w.add(Timer { slot: 1, gen: 0, due_ms: 1010 })
-    w.add(Timer { slot: 2, gen: 0, due_ms: 1005 })
-    assert w.next_in() == .Some(5)
-    w.advance(1004, mut fired)
+    w.add(Timer { slot: 1, gen: 0, due_ns: 1010 * MS })
+    w.add(Timer { slot: 2, gen: 0, due_ns: 1005 * MS })
+    let wait = w.next_in(1000 * MS) ?? 0
+    assert wait >= 5 * MS && wait < 5 * MS + TICK_NS
+    w.advance(1005 * MS - 1, mut fired)
     assert fired.len() == 0
-    w.advance(1009, mut fired)
+    w.advance(1000 * MS + wait, mut fired)
     assert fired.len() == 1 && fired[0].slot == 2
-    w.advance(1010, mut fired)
-    assert fired.len() == 2 && w.next_in() is .None
+    w.advance(1010 * MS - 1, mut fired)
+    assert fired.len() == 1
+    w.advance(1010 * MS + TICK_NS, mut fired)
+    assert fired.len() == 2 && w.next_in(0) is .None
 }
 
 test "a timer beyond the wheel waits its full time" {
     let w = Wheel.new(0)
     let fired: Vec<Timer> = []
-    w.add(Timer { slot: 7, gen: 0, due_ms: 5000 })
-    let t: u64 = 0
-    while t < 4999 {
-        t += 1
-        w.advance(t, mut fired)
-    }
+    w.add(Timer { slot: 7, gen: 0, due_ns: 5000 * MS })
+    for t in 1..5000 { w.advance(t * MS, mut fired) }
     assert fired.len() == 0
-    w.advance(5000, mut fired)
+    w.advance(5000 * MS + TICK_NS, mut fired)
     assert fired.len() == 1
 }
 
-test "no timer is lost or early however time moves" (seed: u64, mut random: std.Tape) {
+test "a wait too long to count is cut short, not a crash" {
+    let w = Wheel.new(77 * MS)
+    w.add(Timer { slot: 0, gen: 0, due_ns: due_after(77 * MS, 0xffff_ffff_ffff_ffff) })
+    let fired: Vec<Timer> = []
+    w.advance(60_000 * MS, mut fired)
+    assert fired.len() == 0 && w.next_in(60_000 * MS) is .Some(_)
+}
+
+test "timers of one moment fire in the order they were added, and their room is used again" {
     let w = Wheel.new(0)
     let fired: Vec<Timer> = []
-    let now: u64 = 0
-    let n = random.pick(20) + 1
-    for i in 0..n { w.add(Timer { slot: i.to_u32(), gen: 0, due_ms: random.pick(3000) + 1 }) }
-    let seen: u64 = 0
-    while w.next_in() is .Some(_) {
-        now += random.pick(1500) + 1
-        w.advance(now, mut fired)
-        for t in fired { assert t.due_ms <= now }
-        seen += fired.len()
+    for round in 0u64..50 {
+        for i in 0u32..20 { w.add(Timer { slot: i, gen: 0, due_ns: (round + 1) * MS }) }
+        w.advance((round + 1) * MS + TICK_NS, mut fired)
+        assert fired.len() == 20
+        for i in 0u64..20 { assert fired[i].slot.to_u64() == i }
         fired.clear()
     }
-    assert seen == n
+    assert w.nodes.len() == 20
+}
+
+test "no timer is lost, early or left behind however time moves" (seed: u64, mut random: std.Tape) {
+    let now: u64 = random.pick(1 << 40)
+    let w = Wheel.new(now)
+    let fired: Vec<Timer> = []
+    let due: Vec<u64> = []
+    let left: u64 = 0
+    for _ in 0..random.pick(60) + 1 {
+        for _ in 0..random.pick(4) {
+            // Anything from already past to several times round the wheel.
+            let at = now + random.pick(900 * MS)
+            w.add(Timer { slot: due.len().to_u32(), gen: 0, due_ns: at })
+            due.push(at)
+            left += 1
+        }
+        // Sometimes exactly as long as the wheel asks for, sometimes any other time.
+        now += if random.pick(2) == 0 { w.next_in(now) ?? 0 } else { random.pick(1500 * MS) }
+        w.advance(now, mut fired)
+        for i in 1..fired.len() { assert fired[i - 1].due_ns < fired[i].due_ns + TICK_NS }
+        for t in fired {
+            assert due[t.slot.to_u64()] <= now && due[t.slot.to_u64()] > 0
+            due[t.slot.to_u64()] = 0
+            left -= 1
+        }
+        fired.clear()
+        for d in due { assert d == 0 || d + 2 * TICK_NS > now }
+    }
+    while w.next_in(now) is .Some(ns) {
+        now += ns
+        w.advance(now, mut fired)
+        for t in fired { assert due[t.slot.to_u64()] <= now }
+        left -= fired.len()
+        fired.clear()
+    }
+    assert left == 0
+}
+
+test "a long stall fires everything, the earlier first" {
+    let w = Wheel.new(0)
+    let fired: Vec<Timer> = []
+    let waits: Vec<u64> = [270, 10, 5000, 600, 268, 400, 5001, 1]
+    for i in 0..waits.len() { w.add(Timer { slot: i.to_u32(), gen: 0, due_ns: waits[i] * MS }) }
+    w.advance(6000 * MS, mut fired)
+    assert fired.len() == waits.len() && w.next_in(6000 * MS) is .None
+    for i in 1..fired.len() { assert fired[i - 1].due_ns < fired[i].due_ns }
+}
+
+test "far timers do not keep waking an idle worker" {
+    let w = Wheel.new(0)
+    let fired: Vec<Timer> = []
+    for i in 0u32..2000 { w.add(Timer { slot: i, gen: 0, due_ns: (15_000 + i.to_u64()) * MS }) }
+    let now: u64 = 0
+    let turns: u64 = 0
+    while fired.len() == 0 {
+        now += w.next_in(now) ?? 0
+        w.advance(now, mut fired)
+        turns += 1
+    }
+    assert turns < 5 && now >= 15_000 * MS
 }
