@@ -25,19 +25,19 @@ Requests per second against [ntex](https://github.com/ntex-rs/ntex) and [cinatra
 
 | Profile | | bloodline | ntex | cinatra |
 |---|---|--:|--:|--:|
-| `baseline` | small GET and POST, HTTP/1.1 | **1.26M** | 1.10M | 1.09M |
-| `limited-conn` | the same, 10 requests per connection | **1.00M** | 893k | 851k |
-| `json` | parse, rearrange and write JSON | 50.6k | 37.1k | **63.6k** |
-| `json-comp` | JSON, gzipped per request | 158k ¹ | **167k** | 160k |
-| `json-tls` | JSON over TLS | **430k** | 369k | 410k |
-| `async` | 4,096 connections, delayed answers | **337k** | 311k | 332k |
-| `echo-ws` | WebSocket echo | **1.33M** | 1.31M | 1.06M |
-| `echo-ws-pipeline` | WebSocket echo, 16 at a time | **19.9M** | 19.0M | 10.6M |
-| `echo-ws-limited` | 10 messages per connection | **952k** | 898k | 701k |
-| `baseline-h2` | small GET, HTTP/2 over TLS | **4.54M** | 4.04M | – |
-| `baseline-h2c` | small GET, HTTP/2 without TLS | **4.92M** | 4.43M | – |
-| `static-h2` | files, HTTP/2 over TLS | **602k** | 342k | – |
-| `json-h2c` | JSON, HTTP/2 without TLS | **773k** | 602k | – |
+| `baseline` | small GET and POST, HTTP/1.1 | **1.22M** | 1.09M | 1.04M |
+| `limited-conn` | the same, 10 requests per connection | **914k** | 808k | 785k |
+| `json` | parse, rearrange and write JSON | 48.7k | 35.9k | **63.1k** |
+| `json-comp` | JSON, gzipped per request | 159k ¹ | **163k** | 158k |
+| `json-tls` | JSON over TLS | **426k** | 355k | 383k |
+| `async` | 4,096 connections, delayed answers | **327k** | 303k | 321k |
+| `echo-ws` | WebSocket echo | 1.22M | **1.23M** | 1.05M |
+| `echo-ws-pipeline` | WebSocket echo, 16 at a time | **19.0M** | 17.8M | 10.5M |
+| `echo-ws-limited` | 10 messages per connection | **914k** | 866k | 682k |
+| `baseline-h2` | small GET, HTTP/2 over TLS | **4.32M** | 3.98M | – |
+| `baseline-h2c` | small GET, HTTP/2 without TLS | **4.93M** | 4.23M | – |
+| `static-h2` | files, HTTP/2 over TLS | **589k** | 331k | – |
+| `json-h2c` | JSON, HTTP/2 without TLS | **794k** | 585k | – |
 
 ¹ The arena scores this one on size too. Bloodline's answers average 1,489 bytes, against 1,927 for ntex and 1,593 for cinatra, which puts it ahead by the arena's formula.
 
@@ -53,18 +53,18 @@ Requests per second against [ntex](https://github.com/ntex-rs/ntex) and [cinatra
 
 ³ Four are "non-strict" and three informational, which Autobahn does not count as failures.
 
-**Where bloodline is behind:** `json`, by a fifth to cinatra. In plain speed it is also 5% behind ntex on `json-comp`.
+**Where bloodline is behind:** `json`, where cinatra is about 30% faster.
 
-**Where it is too close to call:** `echo-ws` against ntex and `async` against cinatra. Both leads are under 2%, which is less than single rounds vary.
+**Where it is too close to call:** `echo-ws` and `json-comp` against ntex, and `async` against cinatra. The gaps are under 3%, which is less than single rounds vary.
 
 <details>
 <summary>How these were measured, and what they do not show</summary>
 
-- Medians of five 4-second rounds, the servers taking turns, measured on 23 December 2026, and `async` a day later, after its timers were rewritten. The other profiles were not all measured again. Old and new builds were compared on `baseline`, `limited-conn` and `echo-ws`, and any difference was too small to tell from noise. Bloodline's rounds stayed within about 3% of its medians.
+- Medians of five 4-second rounds, the servers taking turns, all in one run on 24 December 2026. Most of bloodline's rounds stayed within 8% of its medians, and the furthest was 12% away.
 - An Apple M1 Max, in Docker (OrbStack). Each server had 4 CPUs and the load generator 5 others.
 - **They do not predict an HttpArena result.** The arena uses a 64-core x86 server, more connections and longer runs. This is a laptop with other programs open, on ARM.
 - **cinatra is not at its best here.** Its arena build turns on x86 instructions and a faster TLS library, picotls, and both had to be left out on ARM. Expect it to do better in the arena, on `json-tls` above all.
-- Bloodline's encryption also takes a different path on x86, which has not been measured.
+- Bloodline's speed on x86 has not been measured, and its encryption takes a different path there. An x86 build passes the same compliance suites under emulation.
 - On the small HTTP/2 profiles the server had CPU to spare, so the load generator may have been the limit.
 - Run them yourself with `bench/compare.sh`: see [Checks](#checks).
 
