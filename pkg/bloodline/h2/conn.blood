@@ -27,6 +27,7 @@ pub struct Http2<A> {
     /// Answers with no room to send them yet, oldest first, by place.
     priv waiting: Vec<Vec<Late>>
     priv sending: Vec<Vec<Sending>>
+    priv watch: Vec<Watch>
     priv free: Vec<u32>
     priv at: Vec<u32>
     /// About the request being answered.
@@ -238,9 +239,69 @@ priv fn take_late(mut late: Vec<Late>, stream: u32) -> Option<Late> {
     .None
 }
 
+/// Works through `rx`, as `Protocol.received` does.
+priv fn take<A: bloodline.web.App>(mut h: Http2<A>, i: u64, rx: [u8], mut out: bloodline.Out) -> u64 {
+    let at: u64 = 0
+    let failed = false
+    loop {
+        if out.tx.len() >= bloodline.TURN_MAX { return at }
+        let step: Result<bool, http.H2Error> = try {
+            match h.conns[i].receive(rx, mut at, mut out.tx)? {
+                .Some(.Message { stream, message }) => {
+                    if is_full(h.late[i], h.waiting[i]) {
+                        h.conns[i].reset(stream, .RefusedStream, mut out.tx)
+                        continue
+                    }
+                    let head_only = answer(mut h.app, mut h.reply, mut h.head, message)
+                    offer(mut h, i, stream, head_only, mut out)
+                    true
+                }
+                .Some(.Reset { stream, .. }) => {
+                    forget(mut h, i, stream)
+                    true
+                }
+                .Some(_) => true
+                .None => at < rx.len()
+            }
+        }
+        if out.file is .Some(_) { return at }
+        if out.close { return rx.len() }
+        match step {
+            .Ok(more) => if !more { break }
+            // A stream error has queued its RST_STREAM; the connection carries on.
+            .Err(e) => {
+                if e.stream == 0 {
+                    out.close = true
+                    out.linger = true
+                    return rx.len()
+                }
+                forget(mut h, i, e.stream)
+            }
+        }
+    }
+    // The peer may have made room for what was set aside.
+    while h.waiting[i].len() > 0 && out.tx.len() < bloodline.TURN_MAX {
+        // Streams are independent: one too large for now does not hold up the rest.
+        let k = first_fit(h.conns[i], h.waiting[i]) ?? break
+        let Late { stream, head_only, reply } = (try h.waiting[i].remove(k)).ok() ?? break
+        h.reply = reply
+        offer(mut h, i, stream, head_only, mut out)
+        if out.file is .Some(_) || out.close { return rx.len() }
+    }
+    for k in 0..h.sending[i].len() {
+        let most = portion(h.conns[i], h.sending[i][k].stream)
+        if most == 0 { continue }
+        let next = (try h.sending[i].remove(k)).ok() ?? break
+        next.ask.most = most
+        out.file = .Some(next.ask)
+        break
+    }
+    rx.len()
+}
+
 impl<A: bloodline.web.App> bloodline.Protocol for Http2<A> {
     fn boot(b: bloodline.Boot) -> Http2<A> fails { bloodline.BootError } {
-        Http2<A> { app: A.boot(b)?, reply: bloodline.web.Reply.new(), head: std.bytes.Bytes.new(), conns: [], late: [], waiting: [], sending: [], free: [], at: [] }
+        Http2<A> { app: A.boot(b)?, reply: bloodline.web.Reply.new(), head: std.bytes.Bytes.new(), conns: [], late: [], waiting: [], sending: [], watch: [], free: [], at: [] }
     }
 
     fn alpn(_port: u64) -> Vec<str> { ["h2"] }
@@ -260,67 +321,27 @@ impl<A: bloodline.web.App> bloodline.Protocol for Http2<A> {
                 h.late.push([])
                 h.waiting.push([])
                 h.sending.push([])
+                h.watch.push(Watch {})
             }
         }
     }
 
     fn received(mut h: Http2<A>, slot: u64, rx: [u8], mut out: bloodline.Out) -> u64 {
         let i = h.at[slot].to_u64()
-        let at: u64 = 0
-        let failed = false
-        loop {
-            if out.tx.len() >= bloodline.TURN_MAX { return at }
-            let step: Result<bool, http.H2Error> = try {
-                match h.conns[i].receive(rx, mut at, mut out.tx)? {
-                    .Some(.Message { stream, message }) => {
-                        if is_full(h.late[i], h.waiting[i]) {
-                            h.conns[i].reset(stream, .RefusedStream, mut out.tx)
-                            continue
-                        }
-                        let head_only = answer(mut h.app, mut h.reply, mut h.head, message)
-                        offer(mut h, i, stream, head_only, mut out)
-                        true
-                    }
-                    .Some(.Reset { stream, .. }) => {
-                        forget(mut h, i, stream)
-                        true
-                    }
-                    .Some(_) => true
-                    .None => at < rx.len()
-                }
-            }
-            if out.file is .Some(_) { return at }
-            if out.close { return rx.len() }
-            match step {
-                .Ok(more) => if !more { break }
-                // A stream error has queued its RST_STREAM; the connection carries on.
-                .Err(e) => {
-                    if e.stream == 0 {
-                        out.close = true
-                        out.linger = true
-                        return rx.len()
-                    }
-                    forget(mut h, i, e.stream)
-                }
-            }
+        look(mut h.watch[i], rx)
+        let .Some(bad) = h.watch[i].bad else {
+            let n = take(mut h, i, rx, mut out)
+            used(mut h.watch[i], n)
+            return n
         }
-        // The peer may have made room for what was set aside.
-        while h.waiting[i].len() > 0 && out.tx.len() < bloodline.TURN_MAX {
-            // Streams are independent: one too large for now does not hold up the rest.
-            let k = first_fit(h.conns[i], h.waiting[i]) ?? break
-            let Late { stream, head_only, reply } = (try h.waiting[i].remove(k)).ok() ?? break
-            h.reply = reply
-            offer(mut h, i, stream, head_only, mut out)
-            if out.file is .Some(_) || out.close { return rx.len() }
-        }
-        for k in 0..h.sending[i].len() {
-            let most = portion(h.conns[i], h.sending[i][k].stream)
-            if most == 0 { continue }
-            let next = (try h.sending[i].remove(k)).ok() ?? break
-            next.ask.most = most
-            out.file = .Some(next.ask)
-            break
-        }
+        // What came before the offending frame is still answered.
+        let n = take(mut h, i, rx[..bad], mut out)
+        if out.close { return rx.len() }
+        used(mut h.watch[i], n)
+        if n < bad || out.file is .Some(_) || out.tx.len() >= bloodline.TURN_MAX { return n }
+        push_goaway(h.watch[i].last, mut out.tx)
+        out.close = true
+        out.linger = true
         rx.len()
     }
 
@@ -373,6 +394,7 @@ impl<A: bloodline.web.App> bloodline.Protocol for Http2<A> {
         h.late[i.to_u64()] = []
         h.waiting[i.to_u64()] = []
         h.sending[i.to_u64()] = []
+        h.watch[i.to_u64()] = Watch {}
         h.free.push(i)
     }
 

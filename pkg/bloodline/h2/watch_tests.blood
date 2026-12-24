@@ -1,0 +1,86 @@
+namespace bloodline.h2
+
+/// A frame on `stream` with the payload `body`.
+priv fn frame(kind: u8, flags: u8, stream: u8, body: [u8], mut to: std.bytes.Bytes) {
+    to.push_bytes([0u8, 0, body.len().to_u8(), kind, flags, 0, 0, 0, stream])
+    to.push_bytes(body)
+}
+
+/// A GET of `/` as h2spec sends it, `front` before the fields.
+priv fn get(flags: u8, stream: u8, front: [u8], back: [u8], mut to: std.bytes.Bytes) {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(front)
+    // :method GET, :scheme http, :path /, :authority x
+    body.push_bytes([0x82u8, 0x86, 0x84, 0x41, 0x01, 'x'])
+    body.push_bytes(back)
+    frame(1, flags | 0x05, stream, body, mut to)
+}
+
+/// Serves `frames` in pieces of `step` bytes, offering again what is not used. Returns what the
+/// client hears: each answered stream, then the code and last stream of a GOAWAY.
+priv fn heard(frames: [u8], step: u64) -> str fails { bloodline.BootError } {
+    let h: Http2<Late2> = Http2.boot(bloodline.Boot { worker: 0, seed: [0; 32], values: Map.new() })?
+    let out = bloodline.Out.new()
+    h.opened(0, 0, mut out)
+    let wire = std.bytes.Bytes.new()
+    let _ = http.H2Conn.open(.Client, http.H2Config {}, mut wire)
+    wire.push_bytes(frames)
+    let held = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < wire.len() && !out.close {
+        let n = std.num.min(step, wire.len() - at)
+        held.push_bytes(wire.view_range(at, at + n))
+        at += n
+        let u = h.received(0, held, mut out)
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(held.view_range(u, held.len()))
+        held = rest
+    }
+    let seen = std.bytes.Bytes.new()
+    let tx = out.tx.view_of()
+    let p: u64 = 0
+    while p < tx.len() {
+        let f = tx[p..]
+        if f[3] == HEADERS {
+            seen.push_u64(number(f, 5).to_u64())
+            seen.push_byte(';')
+        }
+        if f[3] == GOAWAY {
+            seen.push_bytes(b"goaway ")
+            seen.push_u64(number(f, 13).to_u64())
+            seen.push_bytes(b" last ")
+            seen.push_u64(number(f, 9).to_u64())
+        }
+        p += FRAME_HEAD + payload(f)
+    }
+    if out.close { seen.push_bytes(b" closed") }
+    seen.to_str() ?? ""
+}
+
+test "a stream that depends on itself ends the connection, after what came before it" {
+    let none: Vec<u8> = []
+    // Every way to name the stream itself: PRIORITY, HEADERS, padded HEADERS, and with the exclusive bit.
+    for way in 0..4 {
+        let wire = std.bytes.Bytes.new()
+        get(0, 1, none, none, mut wire)
+        if way == 0 { frame(2, 0, 3, [0u8, 0, 0, 3, 15], mut wire) }
+        if way == 1 { get(0x20, 3, [0u8, 0, 0, 3, 15], none, mut wire) }
+        if way == 2 { get(0x28, 3, [2u8, 0, 0, 0, 3, 15], [0u8, 0], mut wire) }
+        if way == 3 { frame(2, 0, 3, [0x80u8, 0, 0, 3, 15], mut wire) }
+        get(0, 5, none, none, mut wire)
+        for step in 1..90 { assert heard(wire, step)? == "1;goaway 1 last 1 closed" }
+    }
+}
+
+test "other dependencies are taken, and ignored" {
+    let none: Vec<u8> = []
+    let wire = std.bytes.Bytes.new()
+    frame(2, 0, 9, [0u8, 0, 0, 7, 15], mut wire)
+    get(0x20, 1, [0x80u8, 0, 0, 0, 15], none, mut wire)
+    // A padding length that equals the stream is not a dependency.
+    get(0x28, 3, [3u8, 0, 0, 0, 1, 15], [0u8, 0, 0], mut wire)
+    // Nor is a PING that looks like one.
+    frame(6, 1, 0, [0u8, 0, 0, 0, 0, 0, 0, 0], mut wire)
+    get(0, 5, none, none, mut wire)
+    for step in 1..120 { assert heard(wire, step)? == "1;3;5;" }
+}

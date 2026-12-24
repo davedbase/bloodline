@@ -1,0 +1,98 @@
+namespace bloodline.h2
+
+/// Bytes a client sends before its first frame, which `H2Conn` checks.
+priv const PREFACE: u64 = 24
+priv const FRAME_HEAD: u64 = 9
+priv const HEADERS: u8 = 1
+priv const PRIORITY: u8 = 2
+priv const GOAWAY: u8 = 7
+priv const FLAG_PADDED: u8 = 0x08
+priv const FLAG_PRIORITY: u8 = 0x20
+
+/// Looks for a stream that depends on itself, which RFC 7540 (5.3.1) calls an error and `H2Conn`
+/// passes over. Each byte is looked at once, however the bytes are split.
+priv struct Watch {
+    /// Bytes until the next frame begins.
+    priv skip: u64 = PREFACE
+    /// The start of a frame that came in parts.
+    priv part: [u8; 14] = [0u8; 14]
+    priv have: u64 = 0
+    /// How much of the unused input has been looked at.
+    priv seen: u64 = 0
+    /// Where in the unused input the first offending frame shows itself.
+    priv bad: Option<u64> = .None
+    /// The newest request before it.
+    priv last: u32 = 0
+}
+
+@inline
+priv fn number(b: [u8], at: u64) -> u32 {
+    ((b[at].to_u32() & 0x7f) << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+@inline
+priv fn payload(f: [u8]) -> u64 { (f[0].to_u64() << 16) | (f[1].to_u64() << 8) | f[2].to_u64() }
+
+/// How much of the frame starting with `f` has to be seen: up to the stream it depends on, if it names one.
+@inline
+priv fn needed(f: [u8]) -> u64 {
+    let end = if f[3] == PRIORITY { FRAME_HEAD + 4 }
+        else if f[3] == HEADERS && f[4] & FLAG_PRIORITY != 0 { FRAME_HEAD + 4 + if f[4] & FLAG_PADDED != 0 { 1u64 } else { 0u64 } }
+        else { return FRAME_HEAD }
+    // One too short is for `H2Conn` to refuse.
+    if FRAME_HEAD + payload(f) < end { FRAME_HEAD } else { end }
+}
+
+/// Looks at what is new in `rx`, the unused input.
+priv fn look(mut w: Watch, rx: [u8]) {
+    let at = w.seen
+    while at < rx.len() && w.bad is .None {
+        let rest = rx.len() - at
+        if w.skip > 0 {
+            let n = std.num.min(w.skip, rest)
+            w.skip -= n
+            at += n
+            continue
+        }
+        if w.have == 0 && rest >= FRAME_HEAD {
+            let f = rx[at..]
+            let need = needed(f)
+            if need <= rest {
+                judge(mut w, f, need, at + need - 1)
+                w.skip = FRAME_HEAD + payload(f)
+                continue
+            }
+        }
+        w.part[w.have] = rx[at]
+        w.have += 1
+        at += 1
+        if w.have < FRAME_HEAD { continue }
+        let f = w.part
+        let need = needed(f)
+        if w.have < need { continue }
+        judge(mut w, f, need, at - 1)
+        w.skip = FRAME_HEAD + payload(f) - need
+        w.have = 0
+    }
+    w.seen = w.bad ?? at
+}
+
+@inline
+priv fn judge(mut w: Watch, f: [u8], need: u64, end: u64) {
+    let stream = number(f, 5)
+    if need > FRAME_HEAD && number(f, need - 4) == stream { w.bad = .Some(end) }
+    else if f[3] == HEADERS && stream > w.last { w.last = stream }
+}
+
+/// `n` bytes of the input have been used.
+priv fn used(mut w: Watch, n: u64) {
+    w.seen -= std.num.min(n, w.seen)
+    if w.bad is .Some(b) { w.bad = .Some(b - std.num.min(n, b)) }
+}
+
+/// Tells the peer that it broke the protocol, and which requests were taken before that.
+priv fn push_goaway(last: u32, mut tx: std.bytes.Bytes) {
+    tx.push_bytes([0u8, 0, 8, GOAWAY, 0, 0, 0, 0, 0])
+    tx.push_bytes([(last >> 24).to_u8(), ((last >> 16) & 255).to_u8(), ((last >> 8) & 255).to_u8(), (last & 255).to_u8()])
+    tx.push_bytes([0u8, 0, 0, http.H2Code.Protocol.to_u32().to_u8()])
+}
