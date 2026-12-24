@@ -17,7 +17,7 @@ pub struct Item {
 }
 
 /// The benchmark's routes and the dataset, parsed once per worker.
-pub struct Bench { priv items: Vec<Item>, priv assets: str }
+pub struct Bench { priv items: Vec<Item>, priv assets: str, priv doc: bloodline.json.Document, priv names: Names }
 
 priv fn int_param(req: bloodline.web.Request, name: [u8], otherwise: i64) -> Option<i64> {
     let .Some(raw) = req.query_param(name) else { return .Some(otherwise) }
@@ -61,6 +61,31 @@ priv fn asset(mut s: Bench, req: bloodline.web.Request, mut reply: bloodline.web
     reply.file(req, s.assets, req.path_param("path") ?? b"")
 }
 
+/// The names of what `/json/{count}` answers with.
+priv struct Names {
+    priv items: bloodline.json.Name
+    priv count: bloodline.json.Name
+    priv id: bloodline.json.Name
+    priv name: bloodline.json.Name
+    priv category: bloodline.json.Name
+    priv price: bloodline.json.Name
+    priv quantity: bloodline.json.Name
+    priv active: bloodline.json.Name
+    priv tags: bloodline.json.Name
+    priv rating: bloodline.json.Name
+    priv score: bloodline.json.Name
+    priv total: bloodline.json.Name
+}
+
+priv fn of(name: str) -> bloodline.json.Name { bloodline.json.Name.of(name) }
+
+priv fn Names.new() -> Names {
+    Names {
+        items: of("items"), count: of("count"), id: of("id"), name: of("name"), category: of("category"), price: of("price")
+        quantity: of("quantity"), active: of("active"), tags: of("tags"), rating: of("rating"), score: of("score"), total: of("total")
+    }
+}
+
 /// The first `count` items of the dataset, each with `price * quantity * m`.
 priv fn items(mut s: Bench, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
     let asked = bloodline.web.parse_int(req.path_param("count") ?? b"") ?? -1
@@ -69,89 +94,73 @@ priv fn items(mut s: Bench, req: bloodline.web.Request, mut reply: bloodline.web
     let count = std.num.min(asked.to_u64(), s.items.len())
     let w = reply.json_writer()
     w.begin_object()
-    w.key("items")
+    w.member(s.names.items)
     w.begin_array()
     for i in 0..count {
         let it = s.items.get_view(i) ?? break
         w.begin_object()
-        w.key("id")
+        w.member(s.names.id)
         w.i64(it.id)
-        w.key("name")
+        w.member(s.names.name)
         w.str(it.name)
-        w.key("category")
+        w.member(s.names.category)
         w.str(it.category)
-        w.key("price")
+        w.member(s.names.price)
         w.i64(it.price)
-        w.key("quantity")
+        w.member(s.names.quantity)
         w.i64(it.quantity)
-        w.key("active")
+        w.member(s.names.active)
         w.bool(it.active)
-        w.key("tags")
-        w.value(it.tags)
-        w.key("rating")
-        w.value(it.rating)
-        w.key("total")
+        w.member(s.names.tags)
+        w.begin_array()
+        for t in it.tags { w.str(t) }
+        w.end_array()
+        w.member(s.names.rating)
+        w.begin_object()
+        w.member(s.names.score)
+        w.i64(it.rating.score)
+        w.member(s.names.count)
+        w.i64(it.rating.count)
+        w.end_object()
+        w.member(s.names.total)
         w.i64(it.price.wrapping_mul(it.quantity).wrapping_mul(m))
         w.end_object()
     }
     w.end_array()
-    w.key("count")
+    w.member(s.names.count)
     w.u64(count)
     w.end_object()
     reply.send_json(move w)
 }
 
-/// Reverses every array in `v`, then rotates it right by `k`, which comes to reversing its first
+/// Reverses every array under `n`, then rotates it right by `k`, which comes to reversing its first
 /// `k % len` elements and the others, each on their own.
-priv fn reordered(move v: std.json.Value, k: u64) -> std.json.Value {
-    match move v {
-        .List { items } => {
-            let n = items.len()
-            let split = if n > 0 { k % n } else { 0 }
-            flip(mut items, 0, split)
-            flip(mut items, split, n)
-            reorder_within(mut items, k)
-            .List { items: move items }
-        }
-        .Object { keys, values } => {
-            reorder_within(mut values, k)
-            .Object { keys: move keys, values: move values }
-        }
-        other => other
+priv fn reorder(mut d: bloodline.json.Document, n: bloodline.json.Node, k: u64) {
+    if n.kind() is .List && n.len() > 1 {
+        let split = k % n.len()
+        d.reverse(n, 0, split)
+        d.reverse(n, split, n.len())
+    }
+    for i in 0..n.len() {
+        let m = d.item(n, i)
+        if m.is_container() { reorder(mut d, m, k) }
     }
 }
 
-/// Only what can hold an array is taken out and put back.
-priv fn reorder_within(mut items: buf<std.json.Value>, k: u64) {
-    for i in 0..items.len() {
-        if items[i] is .List { .. } | .Object { .. } {
-            items[i] = reordered(std.mem.replace(mut items[i], .Null), k)
-        }
-    }
-}
-
-priv fn flip(mut items: buf<std.json.Value>, from: u64, to: u64) {
-    let a = from
-    let b = to
-    while a + 1 < b {
-        b -= 1
-        std.buf.swap(mut items, a, b)
-        a += 1
-    }
-}
-
-priv fn turn_round(mut _s: Bench, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+priv fn turn_round(mut s: Bench, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
     let k = bloodline.web.parse_int(req.query_param(b"k") ?? b"") ?? -1
     if k < 0 { return reply.fail(400) }
-    let doc = req.json() catch { std.json.Bad { .. } => return reply.fail(400) }
-    reply.json(reordered(move doc, k.to_u64()))
+    s.doc.parse(req.body) catch { bloodline.json.Malformed { .. } => return reply.fail(400) }
+    let root = s.doc.root()
+    reorder(mut s.doc, root, k.to_u64())
+    reply.document(s.doc)
 }
 
 impl bloodline.web.Site for Bench {
     fn boot(b: bloodline.Boot) -> Bench fails { bloodline.BootError } {
         let text = b.values.lookup_str("dataset") ?? "[]"
         let items: Vec<Item> = std.json.decode(text) catch { std.json.Bad { .. } => fail bloodline.BootError { reason: "the dataset is not what /json expects" } }
-        Bench { items, assets: b.values.lookup_str("static") ?? "/data/static" }
+        Bench { items, assets: b.values.lookup_str("static") ?? "/data/static", doc: bloodline.json.Document.new(), names: Names.new() }
     }
     fn call(mut s: Bench, run: fn(mut Bench, bloodline.web.Request, mut bloodline.web.Reply), req: bloodline.web.Request, mut reply: bloodline.web.Reply) { run(mut s, req, mut reply) }
     fn routes() -> Vec<bloodline.web.Route<Bench>> {

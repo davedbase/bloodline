@@ -1,7 +1,8 @@
 #!/bin/bash
 # Conformance suites side by side against a server image: bench/conform.sh <image>. Needs an HttpArena checkout.
+# Docker blocks io_uring by default, so this tests the epoll loop; RING=1 allows it, and tests that one.
 set -u; ARENA=${ARENA:-/tmp/arena-src}; IMG=$1; N=bl-spec-$$; O=$(mktemp -d /tmp/bl-conf.XXXX); trap 'docker rm -f $N >/dev/null' EXIT
-docker run -d --name $N -v $ARENA/certs:/certs:ro -v $ARENA/data/dataset.json:/data/dataset.json:ro -v $ARENA/data/static:/data/static:ro -e WORKERS=3 $IMG >/dev/null; sleep 1
+docker run -d --name $N ${RING:+--security-opt seccomp=unconfined --ulimit memlock=-1:-1} -v $ARENA/certs:/certs:ro -v $ARENA/data/dataset.json:/data/dataset.json:ro -v $ARENA/data/static:/data/static:ro -e WORKERS=3 $IMG >/dev/null; sleep 1
 # h2spec skips a flow-control test when the answer is shorter than 5 bytes, as most of the benchmark's are.
 P="/spec"
 docker run --rm --network container:$N summerwind/h2spec -h 127.0.0.1 -p 8082 -P "$P" > $O/h2c.log 2>&1 & 

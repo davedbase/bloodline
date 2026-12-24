@@ -1,0 +1,403 @@
+namespace bloodline
+
+// The worker loop on io_uring. Everything a peer goes through is shared with `poll_driver.blood`; only
+// how bytes come and go differs. A receive stays with the kernel and answers each time data comes, and
+// answers are handed over many at a time, so one system call serves a whole batch of connections.
+//
+// - `Watch.Write` means a send is with the kernel. There is one at a time, which keeps answers in
+//   order; what is written meanwhile gathers in the outbox. Input that arrives meanwhile waits.
+// - The kernel holds on to a socket until its last receive and send have come back. A closed peer's
+//   slot and descriptor stay taken until then, so a late completion always finds its own peer.
+
+priv const ON_RECEIVE: u64 = 0
+priv const ON_SEND: u64 = 1u64 << 56
+priv const ON_LISTENER: u64 = 2u64 << 56
+priv const ON_TIMEOUT: u64 = 3u64 << 56
+priv const ON_CANCEL: u64 = 4u64 << 56
+priv const KIND: u64 = 7u64 << 56
+/// Linux's number, which std keeps to itself.
+priv const CANCELED: i32 = 125
+/// Shared receive buffers kept from the kernel, of the 128 there are. It goes round all it has, and
+/// a few that stay in the cache are faster than many that do not. When it runs out it gets more.
+priv const ASIDE_MAX: u64 = 96
+priv const ASIDE_STEP: u64 = 16
+/// Most receives renewed in a turn after they found no buffer.
+priv const RENEW_MAX: u64 = 96
+/// Answers up to this size are copied to a buffer of their own size, larger ones handed over whole.
+priv const SMALL: u64 = 4096
+/// Sends gathered from timers before they are submitted. Thousands can be due at once, and holding all
+/// their answers until the last is written would keep the first peers waiting.
+priv const BATCH: u32 = 32
+/// Most completions handled before timers get a look.
+priv const TURN_EVENTS: u32 = 1024
+/// Most buffers of each kind kept for reuse, and the largest kept.
+priv const SMALL_MAX: u64 = 1024
+priv const LARGE_MAX: u64 = 16
+priv const KEPT_MAX: u64 = 1_048_576
+
+/// Opens a ring into `into`, or leaves it empty where the machine has none to give.
+priv fn open_ring(listener: std.os.Fd, mut into: Vec<std.sys.Uring>) needs { std.sys.Net } {
+    let .Some(native) = std.sys.Net.native_fd(listener) else { return }
+    match std.sys.Uring.open(native) {
+        .Some(ring) => into.push_linear(move ring)
+        .None => {}
+    }
+}
+
+/// Hands over what is queued, making room for more.
+priv fn flush_ring(mut ring: std.sys.Uring) { let _ = ring.submit_and_wait(0) }
+
+/// Asks the kernel for whatever this peer sends from now on. False if it cannot.
+priv fn ring_receive<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(l.peers[slot].fd)
+    let ok = match std.sys.Net.native_fd(fd) {
+        .Some(native) => {
+            let queued = l.rings[0].push_recv_mshot(native, ON_RECEIVE | slot)
+            if !queued {
+                flush_ring(mut l.rings[0])
+                queued = l.rings[0].push_recv_mshot(native, ON_RECEIVE | slot)
+            }
+            queued
+        }
+        .None => false
+    }
+    let _ = std.os.into_raw(move fd)
+    l.peers[slot].armed = ok
+    ok
+}
+
+/// Asks for the receive back. Its last completion says when it is.
+priv fn ring_stop<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) -> bool {
+    if !l.peers[slot].armed || l.peers[slot].stopping { return true }
+    let ok = l.rings[0].push_cancel_recv(ON_RECEIVE | slot, ON_CANCEL)
+    if !ok {
+        flush_ring(mut l.rings[0])
+        ok = l.rings[0].push_cancel_recv(ON_RECEIVE | slot, ON_CANCEL)
+    }
+    l.peers[slot].stopping = ok
+    ok
+}
+
+/// Whether to receive: always when the protocol waits for input. Otherwise until `parked_max` is here,
+/// and again when a quarter of that is left: a renewed receive brings all that has come since, some
+/// 500 KB at a time, so renewing it for each few bytes used would hoard without limit.
+@inline
+priv fn ring_watch<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net } {
+    let held = l.peers[slot].inbox.len()
+    if l.peers[slot].armed {
+        if held >= l.parked_max && (l.peers[slot].watch == .Write || must_wait(l, slot)) { let _ = ring_stop(mut l, slot) }
+        return
+    }
+    if l.peers[slot].ended { return }
+    // One that cannot be renewed leaves the peer to the idle sweep.
+    if held < l.parked_max / 4 || (l.peers[slot].watch == .Read && !must_wait(l, slot)) { let _ = ring_receive(mut l, slot) }
+}
+
+/// Ends a peer's connection. `hang_up` has told the protocol already.
+priv fn ring_hang_up<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64, gen: u32) needs { std.sys.Net } {
+    let raw = l.peers[slot].fd
+    let sending = l.peers[slot].watch == .Write
+    let armed = l.peers[slot].armed
+    if sending || !ring_stop(mut l, slot) {
+        // Ends a receive as well as a send that waits for the peer to read.
+        let fd = std.os.from_raw(raw)
+        if std.sys.Net.native_fd(fd) is .Some(native) { l.rings[0].shutdown_rdwr(native) }
+        let _ = std.os.into_raw(move fd)
+    }
+    let watch: Watch = if sending { .Write } else { .Read }
+    let stopping = l.peers[slot].stopping
+    l.peers[slot] = Peer { gen, watch, armed, stopping, corpse: raw, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() }
+    bury(mut l, slot)
+}
+
+/// Frees a closed peer's slot once the kernel is done with it.
+priv fn bury<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net } {
+    if l.peers[slot].armed || l.peers[slot].watch == .Write { return }
+    close_raw(l.peers[slot].corpse)
+    l.peers[slot].corpse = -1
+    l.peers[slot].stopping = false
+    l.free.push(slot.to_u32())
+}
+
+@inline
+priv fn small_buffer<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>) -> std.bytes.Bytes {
+    match (try l.small.pop()) {
+        .Ok(b) => b
+        .Err(_) => std.bytes.Bytes.with_capacity(SMALL)
+    }
+}
+
+@inline
+priv fn keep_buffer<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, move b: std.bytes.Bytes) {
+    let size = b.cap()
+    b.clear()
+    if size < SMALL || size > KEPT_MAX { return }
+    if size <= 2 * SMALL {
+        if l.small.len() < SMALL_MAX { l.small.push(move b) }
+    } else if l.large.len() < LARGE_MAX { l.large.push(move b) }
+}
+
+/// Hands `tx` from `from` on to the kernel. False if the peer is gone.
+@inline
+priv fn ring_send<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64, move tx: std.bytes.Bytes, from: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let fd = std.os.from_raw(l.peers[slot].fd)
+    let ok = match std.sys.Net.native_fd(fd) {
+        .Some(native) => match l.rings[0].push_send(native, move tx, from, ON_SEND | slot) {
+            .Queued => true
+            .Empty { .. } => false
+            .Full { buf } => {
+                flush_ring(mut l.rings[0])
+                l.rings[0].push_send(native, move buf, from, ON_SEND | slot) is .Queued
+            }
+        }
+        .None => false
+    }
+    let _ = std.os.into_raw(move fd)
+    if !ok {
+        l.peers[slot].watch = .Read
+        hang_up(mut l, slot)
+        return false
+    }
+    l.peers[slot].watch = .Write
+    l.peers[slot].sent_from = from
+    true
+}
+
+/// The end of `settle`: sends what the turn wrote, or puts it behind what is being sent.
+@inline
+priv fn ring_settle<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if l.peers[slot].watch == .Write {
+        if l.out.tx.len() > 0 {
+            l.peers[slot].outbox.push_bytes(l.out.tx)
+            l.out.tx.clear()
+        }
+        return true
+    }
+    if l.peers[slot].outbox.len() > 0 {
+        // Ciphertext, which `flush_sealed` leaves here.
+        let next = std.mem.replace(mut l.peers[slot].outbox, std.bytes.Bytes.new())
+        return ring_send(mut l, slot, move next, 0)
+    }
+    let n = l.out.tx.len()
+    if n > SMALL {
+        let fresh = match (try l.large.pop()) {
+            .Ok(b) => b
+            .Err(_) => std.bytes.Bytes.with_capacity(65536)
+        }
+        return ring_send(mut l, slot, std.mem.replace(mut l.out.tx, move fresh), 0)
+    }
+    if n > 0 {
+        let b = small_buffer(mut l)
+        b.push_bytes(l.out.tx)
+        l.out.tx.clear()
+        return ring_send(mut l, slot, move b, 0)
+    }
+    if l.peers[slot].closing {
+        finish(mut l, slot)
+        return false
+    }
+    true
+}
+
+/// A send came back.
+priv fn on_sent<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64, res: i32, move tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let from = l.peers[slot].sent_from
+    l.peers[slot].watch = .Read
+    if l.peers[slot].corpse >= 0 {
+        bury(mut l, slot)
+        return
+    }
+    let again = res == -std.os.EINTR || res == -std.os.EAGAIN
+    if res < 0 && !again {
+        hang_up(mut l, slot)
+        return
+    }
+    l.peers[slot].seen_s = (l.now_ms / 1000).to_u32()
+    let done = from + (if again { 0 } else { res.to_u64() })
+    if done < tx.len() {
+        let _ = ring_send(mut l, slot, move tx, done)
+        return
+    }
+    keep_buffer(mut l, move tx)
+    if l.peers[slot].outbox.len() > 0 {
+        let next = std.mem.replace(mut l.peers[slot].outbox, std.bytes.Bytes.new())
+        let _ = ring_send(mut l, slot, move next, 0)
+        return
+    }
+    if l.peers[slot].closing {
+        finish(mut l, slot)
+        return
+    }
+    if l.peers[slot].ended && l.peers[slot].inbox.len() == 0 && !owes(l, slot) {
+        hang_up(mut l, slot)
+        return
+    }
+    let gen = l.peers[slot].gen
+    if l.peers[slot].parked { rest(mut l, slot) } else { feed_inbox(mut l, slot) }
+    if l.peers[slot].gen == gen && l.peers[slot].watch == .Write { ring_watch(mut l, slot) }
+}
+
+/// Input is in `rx`.
+@inline
+priv fn on_data<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    if l.peers[slot].drain_until_s != 0 {
+        l.peers[slot].drained += l.rx.len()
+        if l.peers[slot].drained > LINGER_MAX { hang_up(mut l, slot) }
+        return
+    }
+    l.peers[slot].seen_s = (l.now_ms / 1000).to_u32()
+    // It has its last answer coming; nothing it says now changes that.
+    if l.peers[slot].closing { return }
+    if l.peers[slot].tls != 0 {
+        offer_sealed(mut l, slot)
+    } else if l.peers[slot].watch == .Write || must_wait(l, slot) || l.peers[slot].inbox.len() > 0 {
+        l.peers[slot].inbox.push_bytes(l.rx)
+        if l.peers[slot].watch != .Write {
+            if must_wait(l, slot) { rest(mut l, slot) } else { feed_inbox(mut l, slot) }
+        }
+    } else {
+        offer_plain(mut l, slot)
+    }
+}
+
+/// Gives the kernel more of the shared buffers.
+priv fn hand_out<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>) {
+    if l.aside.len() < l.aside_max || l.aside_max == 0 { return }
+    l.aside_max -= std.num.min(ASIDE_STEP, l.aside_max)
+    while l.aside.len() > l.aside_max {
+        let id = l.aside[l.aside.len() - 1]
+        l.aside.truncate(l.aside.len() - 1)
+        l.rings[0].recycle_buf(id)
+    }
+}
+
+/// Renews receives that found every shared buffer taken, no more at a time than there are buffers: all
+/// at once, most would only find them taken again.
+priv fn renew<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, mut turns: Vec<std.sys.Token>) needs { std.sys.Net } {
+    if l.dry.len() == 0 { return }
+    std.mem.swap(mut l.dry, mut turns)
+    let room = RENEW_MAX
+    for t in turns {
+        let slot = t.raw & 0xffff_ffff
+        if token_of(slot, l.peers[slot].gen).raw != t.raw || l.peers[slot].fd < 0 || l.peers[slot].armed { continue }
+        if room == 0 {
+            l.dry.push(t)
+            continue
+        }
+        room -= 1
+        ring_watch(mut l, slot)
+    }
+    turns.clear()
+}
+
+priv fn ring_ended<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if l.peers[slot].drain_until_s != 0 { hang_up(mut l, slot) } else { on_end(mut l, slot) }
+}
+
+/// A receive has something: input, the end of it, or an error. The input is in `rx` already.
+@inline
+priv fn on_received<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64, res: i32, last: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    if last {
+        l.peers[slot].armed = false
+        l.peers[slot].stopping = false
+    }
+    if l.peers[slot].corpse >= 0 {
+        bury(mut l, slot)
+        return
+    }
+    if l.peers[slot].fd < 0 { return }
+    let gen = l.peers[slot].gen
+    if res > 0 {
+        on_data(mut l, slot)
+    } else if res == 0 {
+        ring_ended(mut l, slot)
+    } else if res == -std.os.ENOBUFS {
+        hand_out(mut l)
+        l.dry.push(token_of(slot, l.peers[slot].gen))
+        return
+    } else if res != -CANCELED && res != -std.os.EINTR && res != -std.os.EAGAIN {
+        hang_up(mut l, slot)
+    }
+    if l.peers[slot].gen != gen || l.peers[slot].fd < 0 { return }
+    ring_watch(mut l, slot)
+}
+
+/// Has the kernel say when a listener has connections waiting.
+priv fn ring_listen<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, listener: std.os.Fd, port: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let .Some(native) = std.sys.Net.native_fd(listener) else { fail std.sys.io(.Invalid, "listener") }
+    if l.rings[0].push_poll_mshot(native, ON_LISTENER | port) { return }
+    flush_ring(mut l.rings[0])
+    if !l.rings[0].push_poll_mshot(native, ON_LISTENER | port) { fail std.sys.io(.Invalid, "io_uring queue") }
+}
+
+/// Submits what is queued and waits for a completion, or until the wheel or the sweep is due.
+priv fn ring_wait<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let wait_ns: u64 = if l.more.len() > 0 || l.crowded.len() > 0 || l.dry.len() > 0 { 0 } else {
+        std.num.min(l.wheel.next_in(std.sys.Clock.now()) ?? SWEEP_NS, SWEEP_NS)
+    }
+    if wait_ns > 0 && !l.rings[0].push_timeout(wait_ns, ON_TIMEOUT) {
+        flush_ring(mut l.rings[0])
+        if !l.rings[0].push_timeout(wait_ns, ON_TIMEOUT) { wait_ns = 0 }
+    }
+    let rc = l.rings[0].submit_and_wait(if wait_ns > 0 { 1 } else { 0 })
+    if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EAGAIN && rc != -std.os.EBUSY && rc != -std.os.ENOMEM {
+        fail std.sys.io_of(-rc, "io_uring")
+    }
+}
+
+priv fn run_ring<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, listeners: Vec<std.os.Fd>, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..listeners.len_linear() { ring_listen(mut l, listeners[i], i)? }
+    let fired: Vec<Timer> = []
+    let turns: Vec<std.sys.Token> = []
+    let ports: Vec<u64> = []
+    let next_sweep = l.now_ms + SWEEP_MS
+    while !stop.load(.Relaxed) {
+        ring_wait(mut l)?
+        tick_clock(mut l)
+        for _ in 0..TURN_EVENTS {
+            let c = l.rings[0].pop_cqe()
+            if !c.ok { break }
+            let kind = c.user_data & KIND
+            let at = c.user_data & 0xffff_ffff
+            if kind == ON_RECEIVE {
+                if c.flags & std.sys.URING_CQE_F_BUFFER != 0 {
+                    let id = (c.flags >> 16).to_u16()
+                    l.rx.clear()
+                    if c.res > 0 { l.rings[0].copy_buf_into(id, c.res.to_u32(), mut l.rx) }
+                    if l.aside.len() < l.aside_max { l.aside.push(id) } else { l.rings[0].recycle_buf(id) }
+                }
+                on_received(mut l, at, c.res, c.flags & std.sys.URING_CQE_F_MORE == 0)
+            } else if kind == ON_SEND {
+                let tx = l.rings[0].take_send_buf()
+                on_sent(mut l, at, c.res, move tx)
+            } else if kind == ON_LISTENER {
+                if c.res > 0 { accept_ready(mut l, listeners[at], at) }
+                if c.flags & std.sys.URING_CQE_F_MORE == 0 { ring_listen(mut l, listeners[at], at)? }
+            }
+        }
+        if l.crowded.len() > 0 {
+            std.mem.swap(mut l.crowded, mut ports)
+            for port in ports { accept_ready(mut l, listeners[port], port) }
+            ports.clear()
+        }
+        more_turns(mut l, mut turns)
+        renew(mut l, mut turns)
+        l.wheel.advance(std.sys.Clock.now(), mut fired)
+        for t in fired {
+            on_timer(mut l, t)
+            if l.rings[0].sq_pending_count() >= BATCH { flush_ring(mut l.rings[0]) }
+        }
+        fired.clear()
+        if l.now_ms >= next_sweep {
+            sweep_idle(mut l)
+            l.aside_max = std.num.min(l.aside_max + 1, ASIDE_MAX)
+            if l.resting.len() > 0 {
+                std.mem.swap(mut l.resting, mut ports)
+                for port in ports { accept_ready(mut l, listeners[port], port) }
+                ports.clear()
+            }
+            next_sweep = l.now_ms + SWEEP_MS
+        }
+    }
+}

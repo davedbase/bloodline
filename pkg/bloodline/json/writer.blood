@@ -1,0 +1,192 @@
+namespace bloodline.json
+
+/// Writes JSON a piece at a time, putting in the commas. That lists and objects end where they should,
+/// and that every member of an object has a key, is up to the caller.
+pub struct Writer {
+    priv out: std.bytes.Bytes
+    priv comma: bool
+    priv depth: u64
+}
+
+/// A writer that reuses the memory of `out`, whose contents go.
+pub fn Writer.over(move out: std.bytes.Bytes) -> Writer {
+    let w = Writer { out, comma: false, depth: 0 }
+    w.out.clear()
+    w
+}
+
+pub fn Writer.new() -> Writer { Writer.over(std.bytes.Bytes.new()) }
+
+/// What was written.
+pub fn Writer.finish(move w: Writer) -> std.bytes.Bytes requires w.depth() == 0 { w.out }
+
+@inline
+pub fn Writer.depth(w: Writer) -> u64 { w.depth }
+
+@inline
+priv fn Writer.begin(mut w: Writer, c: u8) {
+    if w.comma { w.out.push_byte(',') }
+    w.out.push_byte(c)
+    w.comma = false
+    w.depth += 1
+}
+
+@inline
+priv fn Writer.end(mut w: Writer, c: u8) {
+    w.out.push_byte(c)
+    w.comma = true
+    w.depth -= 1
+}
+
+@inline
+pub fn Writer.begin_object(mut w: Writer) { w.begin('{') }
+@inline
+pub fn Writer.end_object(mut w: Writer) requires w.depth() > 0 { w.end('}') }
+@inline
+pub fn Writer.begin_array(mut w: Writer) { w.begin('[') }
+@inline
+pub fn Writer.end_array(mut w: Writer) requires w.depth() > 0 { w.end(']') }
+
+/// The bytes of `s`, fewer than eight, as a word filled up with spaces.
+@inline
+priv fn short_word(s: [u8]) -> u64 {
+    let n = s.len()
+    if n == 0 { return 0x2020_2020_2020_2020 }
+    // Pieces that overlap agree where they do.
+    let x = if n >= 4 {
+        std.bytes.load_u32_le(s, 0).to_u64() | (std.bytes.load_u32_le(s, n - 4).to_u64() << ((n - 4) * 8))
+    } else {
+        s[0].to_u64() | (s[n >> 1].to_u64() << ((n >> 1) * 8)) | (s[n - 1].to_u64() << ((n - 1) * 8))
+    }
+    x | (0x2020_2020_2020_2020 << (n * 8))
+}
+
+/// Puts `s` in quotes, but for the last one. Copying and looking for what must be escaped are one pass,
+/// in whole words: what is too much is cut off again. False when something has to be escaped, and then
+/// nothing is written.
+@inline
+priv fn Writer.plain(mut w: Writer, s: [u8]) -> bool {
+    let n = s.len()
+    let from = w.out.len()
+    if w.comma { w.out.push_u16_le(0x222c) } else { w.out.push_byte('"') }
+    let begun = w.out.len()
+    let hits: u64 = 0
+    if n < 8 {
+        let x = short_word(s)
+        hits = first_special(x)
+        w.out.push_u64_le(x)
+    } else {
+        let i: u64 = 0
+        while i + 8 <= n {
+            let x = std.bytes.load_u64_le(s, i)
+            hits = hits | first_special(x)
+            w.out.push_u64_le(x)
+            i += 8
+        }
+        if i < n {
+            let x = std.bytes.load_u64_le(s, n - 8)
+            hits = hits | first_special(x)
+            w.out.push_u64_le(x >> ((8 - (n - i)) * 8))
+        }
+    }
+    w.out.truncate(if hits == 0 { begun + n } else { from })
+    hits == 0
+}
+
+@cold
+priv fn Writer.escaped(mut w: Writer, s: [u8]) {
+    if w.comma { w.out.push_byte(',') }
+    std.json.push_str_bytes(mut w.out, s)
+}
+
+pub fn Writer.key(mut w: Writer, name: str) {
+    if w.plain(name) { w.out.push_u16_le(0x3a22) } else {
+        w.escaped(name)
+        w.out.push_byte(':')
+    }
+    w.comma = false
+}
+
+/// The name of a member, made ready once for `Writer.member` to write often.
+pub struct Name {
+    /// `,"name":` in bytes, when they are no more than sixteen.
+    priv lead: u64 = 0
+    priv more: u64 = 0
+    priv len: u64
+    /// The same for a longer one.
+    priv long: std.bytes.Bytes
+}
+
+pub fn Name.of(name: str) -> Name {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(',')
+    std.json.push_str(mut b, name)
+    b.push_byte(':')
+    let n = b.len()
+    if n > 16 { return Name { len: n, long: b } }
+    b.resize(16, 0)
+    Name { lead: std.bytes.load_u64_le(b, 0), more: std.bytes.load_u64_le(b, 8), len: n, long: std.bytes.Bytes.new() }
+}
+
+/// Like `key`, for a name made ready.
+@inline
+pub fn Writer.member(mut w: Writer, n: Name) {
+    let from = w.out.len()
+    if n.len > 16 { w.out.push_bytes(n.long.view_range(if w.comma { 0 } else { 1 }, n.len)) }
+    else if w.comma {
+        w.out.push_u64_le(n.lead)
+        w.out.push_u64_le(n.more)
+        w.out.truncate(from + n.len)
+    } else {
+        w.out.push_u64_le((n.lead >> 8) | (n.more << 56))
+        w.out.push_u64_le(n.more >> 8)
+        w.out.truncate(from + n.len - 1)
+    }
+    w.comma = false
+}
+
+pub fn Writer.str(mut w: Writer, s: str) {
+    if w.plain(s) { w.out.push_byte('"') } else { w.escaped(s) }
+    w.comma = true
+}
+
+pub fn Writer.u64(mut w: Writer, x: u64) {
+    if w.comma { w.out.push_byte(',') }
+    w.out.push_u64(x)
+    w.comma = true
+}
+
+pub fn Writer.i64(mut w: Writer, x: i64) {
+    if w.comma { w.out.push_byte(',') }
+    w.out.push_i64(x)
+    w.comma = true
+}
+
+pub fn Writer.bool(mut w: Writer, x: bool) { if x { w.word(b"true") } else { w.word(b"false") } }
+pub fn Writer.null(mut w: Writer) { w.word(b"null") }
+
+@inline
+priv fn Writer.word(mut w: Writer, s: [u8]) {
+    if w.comma { w.out.push_byte(',') }
+    w.out.push_bytes(s)
+    w.comma = true
+}
+
+/// Any value the standard library can write. A number that is not finite becomes `null`.
+pub fn Writer.value<T: std.Json>(mut w: Writer, x: T) {
+    if w.comma { w.out.push_byte(',') }
+    let from = w.out.len()
+    let room: u64 = 64
+    loop {
+        w.out.resize(from + room, 0)
+        let at = from
+        {
+            let into: [u8] = w.out.slice_mut(0, from + room)
+            std.Json.to_json(x, mut into, mut at)
+        }
+        w.out.truncate(at)
+        if at <= from + room { break }
+        room = at - from
+    }
+    w.comma = true
+}

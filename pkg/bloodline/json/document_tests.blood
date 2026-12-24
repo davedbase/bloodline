@@ -1,0 +1,118 @@
+namespace bloodline.json
+
+priv fn again(src: [u8]) -> str fails { Malformed } {
+    let d = Document.new()
+    d.parse(src)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte('>')
+    d.write(mut out)
+    let s = out.to_str() ?? "not UTF-8"
+    s[1..].clone()
+}
+
+test "documents come back as they were" {
+    for s in ["null", "true", "false", "0", "-1", "[]", "{}", "\"\"", "[[],{}]", "{\"a\":{\"b\":[1,2,{\"c\":null}]},\"\":\"\"}",
+        "123456789012345678", "9223372036854775807", "-9223372036854775808", "18446744073709551615", "0.5", "-1.25", "1.7976931348623157e+308", "5e-324",
+        "\"1234567\"", "\"12345678\"", "\"123456789\"", "\"\\\"\\\\\\n\\u0001\"", "\"é\"", "\"a longer text that is copied in one go, more than forty-eight bytes\""] {
+        assert again(s)? == s
+    }
+    assert again(" { \"a\" : [ 1 , \n2 ] ,\t\"b\" : true } \r\n")? == "{\"a\":[1,2],\"b\":true}"
+    assert again("\"\\u0041\\u00e9\\u20ac\\ud83d\\ude80\\/\\t\\u0022\"")? == "\"Aé€🚀/\\t\\\"\""
+    assert again("\"\\ud83d\"")? == "\"\u{fffd}\"" && again("\"\\ud83d\\u0041\"")? == "\"\u{fffd}A\"" && again("\"\\ude80x\"")? == "\"\u{fffd}x\""
+    assert again("1e2")? == "100" || again("1e2")? == "100.0" || again("1e2")? == "1e2"
+}
+
+test "what is not JSON is refused" {
+    for s in ["", " ", "nul", "nulll", "tru", "01", "-", "+1", "1.", ".5", "1e", "1e+", "1e999", "[", "]", "[1", "[1,", "[1,]", "[,1]", "[1 2]", "{", "{\"a\"", "{\"a\":", "{\"a\":1", "{\"a\":1,}",
+        "{a:1}", "{\"a\" 1}", "{1:1}", "[1}", "{\"a\":1]", "\"", "\"a", "\"\\", "\"\\x\"", "\"\\u12\"", "\"\\u12g4\"", "\"a\nb\"", "\"12345678\t\"", "1 1", "[] []", "\u{feff}1", "'a'", "NaN", "[1]x"] {
+        assert (try again(s)) is .Err(_)
+    }
+    assert (try again([0x22u8, 0xff, 0x22])) is .Err(_)
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..DEPTH_MAX { deep.push_byte('[') }
+    for _ in 0..DEPTH_MAX { deep.push_byte(']') }
+    assert again(deep)?.len() == DEPTH_MAX * 2
+    let deeper = std.bytes.Bytes.new()
+    for _ in 0..1_000_000 { deeper.push_byte('[') }
+    assert (try again(deeper)) is .Err(_)
+}
+
+test "members can be read and moved" {
+    let d = Document.new()
+    d.parse(b"{\"list\":[1,\"two\",3.5,[4],true],\"n\":-7,\"n\":8}")?
+    let root = d.root()
+    assert root.kind() is .Object && root.len() == 3 && d.key(root, 0).eq(b"list")
+    assert (d.get(root, b"n") ?? root).int() == .Some(8) && d.get(root, b"x") is .None
+    let list = d.get(root, b"list") ?? root
+    assert list.kind() is .List && list.len() == 5
+    assert (d.text(d.item(list, 1)) ?? b"").eq(b"two") && d.item(list, 2).float() == .Some(3.5) && d.item(list, 4).bool() == .Some(true)
+    d.reverse(list, 0, 5)
+    d.swap(list, 0, 4)
+    let out = std.bytes.Bytes.new()
+    d.write(mut out)
+    assert out.view_of().eq(b"{\"list\":[1,[4],3.5,\"two\",true],\"n\":-7,\"n\":8}")
+    // A failure leaves nothing of the last one behind.
+    assert (try d.parse(b"[1,")) is .Err(_) && d.root().kind() is .Null
+}
+
+/// Any value, made at random.
+priv fn grow(mut to: std.bytes.Bytes, mut r: std.rand.Rng, depth: u64) {
+    match r.below(if depth > 5 { 6u64 } else { 9u64 }) {
+        0 => to.push_str("null")
+        1 => to.push_i64(r.next().to_i64() >> r.below(64).to_i64())
+        2 => to.push_str(std.json.encode((r.unit() - 0.5) * (r.below(1_000_000).to_f64() + 1.0)))
+        3 | 4 | 5 => {
+            to.push_byte('"')
+            for _ in 0..r.below(40) {
+                match r.below(12) {
+                    0 => to.push_str("\\n")
+                    1 => to.push_str("\\u00e9")
+                    2 => to.push_str("é")
+                    3 => to.push_str("\\\"")
+                    _ => to.push_byte('a' + r.below(26).to_u8())
+                }
+            }
+            to.push_byte('"')
+        }
+        6 | 7 => {
+            to.push_byte('[')
+            for i in 0..r.below(6) {
+                if i > 0 { to.push_str(", ") }
+                grow(mut to, mut r, depth + 1)
+            }
+            to.push_byte(']')
+        }
+        _ => {
+            to.push_byte('{')
+            for i in 0..r.below(6) {
+                if i > 0 { to.push_byte(',') }
+                to.push_byte('"')
+                to.push_u64(i)
+                to.push_str("\": ")
+                grow(mut to, mut r, depth + 1)
+            }
+            to.push_byte('}')
+        }
+    }
+}
+
+test "any document reads the same as with the standard library" {
+    let r = std.rand.seeded(7)
+    let d = Document.new()
+    for _ in 0..300 {
+        let src = std.bytes.Bytes.new()
+        grow(mut src, mut r, 0)
+        d.parse(src)?
+        let out = std.bytes.Bytes.new()
+        d.write(mut out)
+        assert out.view_of().eq(std.json.encode(std.json.Value.parse_bytes(src)?))
+        // Whatever is cut off or changed, both agree on whether it is JSON. No `e` is put in: numbers too
+        // large to write back are refused only here.
+        let cut = src.len() * r.below(100) / 100
+        assert ((try d.parse(src.view_range(0, cut))) is .Ok(_)) == ((try std.json.Value.parse_bytes(src.view_range(0, cut))) is .Ok(_))
+        let at = r.below(src.len())
+        src.set(at, "[]{},:\"\\ 0-.\nxt".byte(r.below(15)))
+        let mine = (try d.parse(src)) is .Ok(_)
+        if mine != ((try std.json.Value.parse_bytes(src)) is .Ok(_)) { assert "differs" == (src.to_str() ?? "") }
+    }
+}

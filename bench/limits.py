@@ -9,6 +9,11 @@ BIG = 300 << 20
 
 def serve(static, fds=None, **env):
     pre = (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (fds, fds))) if fds else None
+    # The kernel takes a killed server's io_uring apart in the background, listener included: a client
+    # that connects in those milliseconds gets the old one, and is reset.
+    for _ in range(100):
+        try: socket.create_connection((HOST, 8080), 1).close(); time.sleep(.01)
+        except OSError: break
     p = subprocess.Popen([sys.argv[1]], env={**os.environ, "WORKERS": "1", "STATIC": static, **env}, preexec_fn=pre, stdout=subprocess.DEVNULL)
     for _ in range(100):
         try: socket.create_connection((HOST, 8080), 1).close(); return p

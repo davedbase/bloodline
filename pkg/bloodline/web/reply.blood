@@ -94,15 +94,21 @@ pub fn Reply.json<T: std.Json>(mut r: Reply, x: T) {
 }
 
 /// A JSON writer over this answer's buffer, for `send_json` to take back.
-pub fn Reply.json_writer(mut r: Reply) -> std.json.Writer {
-    r.body.clear()
-    std.json.Writer.from_bytes(std.mem.replace(mut r.body, std.bytes.Bytes.new()))
+pub fn Reply.json_writer(mut r: Reply) -> bloodline.json.Writer {
+    bloodline.json.Writer.over(std.mem.replace(mut r.body, std.bytes.Bytes.new()))
 }
 
 /// Answers what `w` holds: one whole value.
-pub fn Reply.send_json(mut r: Reply, move w: std.json.Writer) requires w.depth() == 0 {
+pub fn Reply.send_json(mut r: Reply, move w: bloodline.json.Writer) requires w.depth() == 0 {
     r.content_type = "application/json"
-    r.body = w.finish_bytes()
+    r.body = w.finish()
+}
+
+/// Answers a parsed document.
+pub fn Reply.document(mut r: Reply, d: bloodline.json.Document) {
+    r.content_type = "application/json"
+    r.body.clear()
+    d.write(mut r.body)
 }
 
 /// The header lines `header` added.

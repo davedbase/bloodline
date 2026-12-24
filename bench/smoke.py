@@ -312,6 +312,7 @@ class H2Peer:
     """An HTTP/2 client that grants exactly the credit it is told to."""
     def __init__(self, tls=False, stream=65535, conn=0):
         s = socket.create_connection((HOST, H2S if tls else H2), 10)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         if tls:
             c = ssl.create_default_context(); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE; c.set_alpn_protocols(["h2"])
             s = c.wrap_socket(s, server_hostname="x")
@@ -443,6 +444,14 @@ def reset_burst():
         s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)); s.connect((HOST, H1)); s.close()
     t = time.time(); assert ask(False, "/baseline11?a=1&b=2")[2] == b"3"; took = time.time() - t; assert took < .3, took
 
+def crowd():
+    """Many clients that speak at once, again and again: more than io_uring has receive buffers for."""
+    held = [dial(False) for _ in range(400)]; time.sleep(1.2)  # past a sweep, which changes how many are in use
+    for i in range(12):
+        for s in held: s.sendall(b"GET /delay/20 HTTP/1.1\r\nHost: x\r\n\r\n" if i % 2 else GET)
+        for s in held: assert Reader(s).response()[0] == 200, i
+    for s in held: s.close()
+
 def unreadable(tls):
     """A sibling that cannot be read does not hide the file; a file that cannot is missing for HEAD too."""
     if not STATIC or os.geteuid() == 0: return "skipped"
@@ -457,7 +466,7 @@ def unreadable(tls):
 
 failed = 0
 CASES = [(f"{f.__name__}{' tls' if t else ''}", f, (t,)) for f in (basics, split, pipeline, delayed_in_order, big_echo, refuses, slow_chunked, json_routes, files, half_closed, framing, greedy, curl_h2, h2_updates, h2_stalled, h2_full, unreadable) for t in (False, True)]
-for name, f, a in CASES + [("never_early", never_early, ()), ("big_files", big_files, ()), ("tls_edges", tls_edges, ()), ("h2_half_closed", h2_half_closed, ()), ("close_whole", close_whole, ()), ("reset_burst", reset_burst, ()), ("websocket", websocket, ())]:
+for name, f, a in CASES + [("never_early", never_early, ()), ("big_files", big_files, ()), ("tls_edges", tls_edges, ()), ("h2_half_closed", h2_half_closed, ()), ("close_whole", close_whole, ()), ("reset_burst", reset_burst, ()), ("crowd", crowd, ()), ("websocket", websocket, ())]:
     try: note = f(*a) or ""; print("pass", name, note)
     except Exception as e: failed += 1; print("FAIL", name, type(e).__name__, str(e)[:300])
 print("failed:", failed); sys.exit(failed > 0)

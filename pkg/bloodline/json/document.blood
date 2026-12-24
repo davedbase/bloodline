@@ -1,0 +1,509 @@
+/// JSON whose shape only the data knows, held in a few flat buffers.
+namespace bloodline.json
+
+priv const NULL: u64 = 0
+priv const FALSE: u64 = 1
+priv const TRUE: u64 = 2
+priv const INT: u64 = 3
+priv const UINT: u64 = 4
+priv const FLOAT: u64 = 5
+/// Text that can be written as it is.
+priv const PLAIN: u64 = 6
+/// Text with something in it to escape.
+priv const TEXT: u64 = 7
+priv const LIST: u64 = 8
+priv const OBJECT: u64 = 9
+
+/// Deepest nesting accepted.
+pub const DEPTH_MAX: u64 = 128
+/// Buffers grown past this are let go at the next document.
+priv const KEEP_MAX: u64 = 1_048_576
+
+/// Not JSON, seen at byte `at`.
+pub struct Malformed { pub at: u64 }
+
+pub enum Kind { Null, Bool, Number, Text, List, Object }
+
+/// One value of a `Document`, by place: it means nothing in another one, or after the next `parse`.
+@derive(Copy)
+pub struct Node {
+    /// The kind in the low four bits. Above them the bytes of a text, or the members of a list or object.
+    priv head: u64
+    /// The number itself, or where the text or the first member lies.
+    priv at: u64
+}
+
+/// A parsed document. It owns every key and text, decoded, so the input can go. One that is parsed into
+/// again and again stops allocating once it has seen its largest input.
+pub struct Document {
+    /// Decoded text, end to end.
+    priv text: std.bytes.Bytes
+    /// Members of lists and objects, those of one beside each other. An object has key, value, key, value.
+    priv nodes: Vec<Node>
+    priv root: Node
+    /// Never less than the bytes that writing it takes.
+    priv room: u64
+    /// While parsing: members of what is still open, and where each of those began.
+    priv open: Vec<Node>
+    priv begun: Vec<u64>
+}
+
+pub fn Document.new() -> Document {
+    Document { text: std.bytes.Bytes.new(), nodes: [], root: Node { head: NULL, at: 0 }, room: 8, open: [], begun: [] }
+}
+
+@inline
+priv fn byte_at(s: [u8], at: u64) -> u8 { if at < s.len() { s[at] } else { 0 } }
+
+@inline
+priv fn skip_space(s: [u8], from: u64) -> u64 {
+    let at = from
+    while at < s.len() && s[at] <= ' ' && (s[at] == ' ' || s[at] == '\n' || s[at] == '\r' || s[at] == '\t') { at += 1 }
+    at
+}
+
+/// The high bit of the first byte in `x` that is a quote, a backslash or a control character. Bits
+/// above that one may be set wrongly.
+@overflow(wrap)
+@inline
+priv fn first_special(x: u64) -> u64 {
+    let ones: u64 = 0x0101_0101_0101_0101
+    let highs: u64 = 0x8080_8080_8080_8080
+    let quote = x ^ (ones * 0x22)
+    let slash = x ^ (ones * 0x5c)
+    (((x - ones * 0x20) & ~x) | ((quote - ones) & ~quote) | ((slash - ones) & ~slash)) & highs
+}
+
+priv fn hex4(s: [u8], at: u64) -> u32 fails { Malformed } {
+    let v: u32 = 0
+    for i in 0..4 {
+        let c = byte_at(s, at + i)
+        let l = c | 0x20
+        let d = if c >= '0' && c <= '9' { c - '0' } else if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { fail Malformed { at: at + i } }
+        v = (v << 4) | d.to_u32()
+    }
+    v
+}
+
+/// Decodes the escape at `at`, which is a backslash, to `w`. Returns whether it has to be escaped again.
+priv fn read_escape(s: [u8], mut at: u64, mut text: std.bytes.Bytes, mut w: u64) -> bool fails { Malformed } {
+    let c = byte_at(s, at + 1)
+    let plain: u8 = match c {
+        'n' => '\n'
+        't' => '\t'
+        'r' => '\r'
+        'b' => 8
+        'f' => 12
+        '"' => '"'
+        '\\' => '\\'
+        '/' => '/'
+        'u' => {
+            let v = hex4(s, at + 2)?
+            at += 6
+            if v >= 0xd800 && v < 0xe000 {
+                // Half a pair on its own stands for nothing.
+                let low = if v < 0xdc00 && byte_at(s, at) == '\\' && byte_at(s, at + 1) == 'u' { hex4(s, at + 2)? } else { 0 }
+                if low >= 0xdc00 && low < 0xe000 {
+                    v = 0x10000 + ((v - 0xd800) << 10) + (low - 0xdc00)
+                    at += 6
+                } else { v = 0xfffd }
+            }
+            if v < 0x80 {
+                text.set(w, v.to_u8())
+                w += 1
+                return v < 0x20 || v == 0x22 || v == 0x5c
+            }
+            if v < 0x800 {
+                text.set(w, (0xc0 | (v >> 6)).to_u8())
+                w += 1
+            } else {
+                if v < 0x10000 {
+                    text.set(w, (0xe0 | (v >> 12)).to_u8())
+                    w += 1
+                } else {
+                    text.set(w, (0xf0 | (v >> 18)).to_u8())
+                    text.set(w + 1, (0x80 | ((v >> 12) & 63)).to_u8())
+                    w += 2
+                }
+                text.set(w, (0x80 | ((v >> 6) & 63)).to_u8())
+                w += 1
+            }
+            text.set(w, (0x80 | (v & 63)).to_u8())
+            w += 1
+            return false
+        }
+        _ => fail Malformed { at: at + 1 }
+    }
+    text.set(w, plain)
+    at += 2
+    w += 1
+    plain != '/'
+}
+
+/// Copies the text at `at`, just past its quote, to `w`. The input is known to be UTF-8.
+@inline
+priv fn read_text(s: [u8], mut at: u64, mut text: std.bytes.Bytes, mut w: u64) -> Node fails { Malformed } {
+    let from = w
+    let kind = PLAIN
+    loop {
+        while at + 8 <= s.len() {
+            let x = std.bytes.load_u64_le(s, at)
+            text.put_u64_le(w, x)
+            let hit = first_special(x)
+            let n = if hit == 0 { 8 } else { hit.trailing_zeros() >> 3 }
+            at += n
+            w += n
+            if hit != 0 { break }
+        }
+        let c = byte_at(s, at)
+        if c == '"' {
+            at += 1
+            return Node { head: ((w - from) << 4) | kind, at: from }
+        }
+        if c == '\\' {
+            if read_escape(s, mut at, mut text, mut w)? { kind = TEXT }
+            continue
+        }
+        if c < 0x20 { fail Malformed { at } }
+        text.set(w, c)
+        at += 1
+        w += 1
+    }
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The number at `at`. Whole ones keep all their digits as far as 64 bits go.
+@inline
+priv fn read_number(s: [u8], mut at: u64) -> Node fails { Malformed } {
+    let from = at
+    let minus = byte_at(s, at) == '-'
+    if minus { at += 1 }
+    let first = at
+    let v: u64 = 0
+    while at < s.len() && is_digit(s[at]) && at - first < 18 {
+        v = v * 10 + (s[at] - '0').to_u64()
+        at += 1
+    }
+    if at == first || (s[first] == '0' && at > first + 1) { fail Malformed { at: first } }
+    let next = byte_at(s, at)
+    if next != '.' && (next | 0x20) != 'e' && !is_digit(next) {
+        return Node { head: INT, at: if minus { (0 - v.to_i64()).to_u64() } else { v } }
+    }
+    long_number(s, mut at, from)?
+}
+
+priv fn long_number(s: [u8], mut at: u64, from: u64) -> Node fails { Malformed } {
+    while is_digit(byte_at(s, at)) { at += 1 }
+    let whole = true
+    if byte_at(s, at) == '.' {
+        whole = false
+        at += 1
+        let digits = at
+        while is_digit(byte_at(s, at)) { at += 1 }
+        if at == digits { fail Malformed { at } }
+    }
+    if (byte_at(s, at) | 0x20) == 'e' {
+        whole = false
+        at += 1
+        if byte_at(s, at) == '+' || byte_at(s, at) == '-' { at += 1 }
+        let digits = at
+        while is_digit(byte_at(s, at)) { at += 1 }
+        if at == digits { fail Malformed { at } }
+    }
+    let raw = s[from..at]
+    if whole {
+        let small: Option<i64> = try std.num.parse_i64_bytes(raw)
+        if small is .Some(v) { return Node { head: INT, at: v.to_u64() } }
+        let large: Option<u64> = try std.num.parse_u64(std.bytes.to_str(raw) ?? "")
+        if large is .Some(v) { return Node { head: UINT, at: v } }
+    }
+    let v = std.num.parse_f64_bytes(raw) catch { _ => fail Malformed { at: from } }
+    // JSON has no way to write it back.
+    if !v.is_finite() { fail Malformed { at: from } }
+    Node { head: FLOAT, at: v.to_bits() }
+}
+
+@inline
+priv fn read_word(s: [u8], mut at: u64, word: [u8], kind: u64) -> Node fails { Malformed } {
+    if s.len() - at < word.len() || !s[at..at + word.len()].eq(word) { fail Malformed { at } }
+    at += word.len()
+    Node { head: kind, at: 0 }
+}
+
+/// Room for `n` with what may stand around it.
+@inline
+priv fn room_of(n: Node) -> u64 {
+    match n.head & 15 {
+        PLAIN => (n.head >> 4) + 4
+        TEXT => (n.head >> 4) * 6 + 4
+        INT | UINT => 22
+        FLOAT => 34
+        _ => 6
+    }
+}
+
+/// Replaces what `d` held with the document in `s`. After a failure it holds `null`.
+pub fn Document.parse(mut d: Document, s: [u8]) fails { Malformed } {
+    if d.text.len() > KEEP_MAX || d.nodes.cap() * 16 > KEEP_MAX || d.open.cap() * 16 > KEEP_MAX { d = Document.new() }
+    d.nodes.clear()
+    d.open.clear()
+    d.begun.clear()
+    d.root = Node { head: NULL, at: 0 }
+    d.room = 8
+    if !std.bytes.is_valid_utf8(s) { fail Malformed { at: 0 } }
+    // Decoded text is never longer than its source, and is written eight bytes at a time.
+    if d.text.len() < s.len() + 16 { d.text.resize(s.len() + 16, 0) }
+    let room: u64 = 32
+    let w: u64 = 0
+    let at = skip_space(s, 0)
+    // The number of members of what is open that came before it, doubled, and one more for an object.
+    let base: u64 = 0
+    let in_object = false
+    loop {
+        // A value begins here.
+        let c = byte_at(s, at)
+        let v = if c == '"' {
+            at += 1
+            read_text(s, mut at, mut d.text, mut w)?
+        } else if c == '{' || c == '[' {
+            if d.begun.len() == DEPTH_MAX { fail Malformed { at } }
+            d.begun.push((base << 1) | (if in_object { 1u64 } else { 0u64 }))
+            base = d.open.len()
+            in_object = c == '{'
+            at = skip_space(s, at + 1)
+            if byte_at(s, at) != (if in_object { '}' } else { ']' }) {
+                if in_object { read_key(s, mut at, mut d, mut w, mut room)? }
+                continue
+            }
+            at += 1
+            let n = Node { head: if in_object { OBJECT } else { LIST }, at: 0 }
+            let b = d.begun.pop() ?? 0
+            in_object = (b & 1) != 0
+            base = b >> 1
+            n
+        } else if c == 't' { read_word(s, mut at, b"true", TRUE)?
+        } else if c == 'f' { read_word(s, mut at, b"false", FALSE)?
+        } else if c == 'n' { read_word(s, mut at, b"null", NULL)?
+        } else { read_number(s, mut at)? }
+        room += room_of(v)
+        // The value is whole, and perhaps what it ends is too.
+        loop {
+            if d.begun.len() == 0 {
+                at = skip_space(s, at)
+                if at != s.len() { fail Malformed { at } }
+                d.root = v
+                d.room = room
+                return
+            }
+            d.open.push(v)
+            if byte_at(s, at) <= ' ' { at = skip_space(s, at) }
+            let c = byte_at(s, at)
+            at += 1
+            if c == ',' {
+                if byte_at(s, at) <= ' ' { at = skip_space(s, at) }
+                if in_object { read_key(s, mut at, mut d, mut w, mut room)? }
+                break
+            }
+            if c != (if in_object { '}' } else { ']' }) { fail Malformed { at: at - 1 } }
+            let n = d.open.len() - base
+            let from = d.nodes.len()
+            d.nodes.reserve(n)
+            for i in base..base + n { d.nodes.push(d.open[i]) }
+            d.open.truncate(base)
+            v = Node { head: if in_object { ((n >> 1) << 4) | OBJECT } else { (n << 4) | LIST }, at: from }
+            room += 6
+            let b = d.begun.pop() ?? 0
+            in_object = (b & 1) != 0
+            base = b >> 1
+        }
+    }
+}
+
+@inline
+priv fn read_key(s: [u8], mut at: u64, mut d: Document, mut w: u64, mut room: u64) fails { Malformed } {
+    if byte_at(s, at) != '"' { fail Malformed { at } }
+    at += 1
+    let k = read_text(s, mut at, mut d.text, mut w)?
+    room += room_of(k)
+    d.open.push(k)
+    if byte_at(s, at) != ':' {
+        at = skip_space(s, at)
+        if byte_at(s, at) != ':' { fail Malformed { at } }
+    }
+    at += 1
+    if byte_at(s, at) <= ' ' { at = skip_space(s, at) }
+}
+
+@inline
+pub fn Document.root(d: Document) -> Node { d.root }
+
+@inline
+pub fn Node.kind(n: Node) -> Kind {
+    match n.head & 15 {
+        NULL => .Null
+        FALSE | TRUE => .Bool
+        INT | UINT | FLOAT => .Number
+        PLAIN | TEXT => .Text
+        LIST => .List
+        _ => .Object
+    }
+}
+
+/// Whether other values can be inside.
+@inline
+pub fn Node.is_container(n: Node) -> bool { (n.head & 15) >= LIST }
+
+/// Members of a list or an object, and 0 for anything else.
+@inline
+pub fn Node.len(n: Node) -> u64 { if n.is_container() { n.head >> 4 } else { 0 } }
+
+/// The value of member `i` of a list or an object.
+@inline
+pub fn Document.item(d: Document, n: Node, i: u64) -> Node requires i < n.len() {
+    d.nodes[if (n.head & 15) == LIST { n.at + i } else { n.at + i * 2 + 1 }]
+}
+
+/// The key of member `i` of an object, and nothing for a list.
+pub fn Document.key(d: Document, n: Node, i: u64) -> [u8] from { d } requires i < n.len() {
+    if (n.head & 15) != OBJECT { return d.text.view_range(0, 0) }
+    let k = d.nodes[n.at + i * 2]
+    d.text.view_range(k.at, k.at + (k.head >> 4))
+}
+
+/// The last member of an object called `key`.
+pub fn Document.get(d: Document, n: Node, key: [u8]) -> Option<Node> {
+    if (n.head & 15) != OBJECT { return .None }
+    let i = n.len()
+    while i > 0 {
+        i -= 1
+        if d.key(n, i).eq(key) { return .Some(d.item(n, i)) }
+    }
+    .None
+}
+
+pub fn Document.text(d: Document, n: Node) -> Option<[u8]> from { d } {
+    if (n.head & 15) != PLAIN && (n.head & 15) != TEXT { return .None }
+    .Some(d.text.view_range(n.at, n.at + (n.head >> 4)))
+}
+
+pub fn Node.bool(n: Node) -> Option<bool> { if n.head == TRUE { .Some(true) } else if n.head == FALSE { .Some(false) } else { .None } }
+
+/// A whole number, if it is one and fits.
+pub fn Node.int(n: Node) -> Option<i64> { if n.head == INT { .Some(n.at.to_i64()) } else { .None } }
+
+pub fn Node.float(n: Node) -> Option<f64> {
+    if n.head == FLOAT { return .Some(std.f64.from_bits(n.at)) }
+    if n.head == INT { return .Some(n.at.to_i64().to_f64()) }
+    if n.head == UINT { return .Some(n.at.to_f64()) }
+    .None
+}
+
+/// Exchanges members `i` and `j` of a list.
+pub fn Document.swap(mut d: Document, n: Node, i: u64, j: u64) requires i < n.len() && j < n.len() && n.kind() is .List {
+    let x = d.nodes[n.at + i]
+    d.nodes[n.at + i] = d.nodes[n.at + j]
+    d.nodes[n.at + j] = x
+}
+
+/// Reverses members `from..to` of a list.
+pub fn Document.reverse(mut d: Document, n: Node, from: u64, to: u64) requires from <= to && to <= n.len() && n.kind() is .List {
+    let a = n.at + from
+    let b = n.at + to
+    while a + 1 < b {
+        b -= 1
+        let x = d.nodes[a]
+        d.nodes[a] = d.nodes[b]
+        d.nodes[b] = x
+        a += 1
+    }
+}
+
+/// Appends the document to `to`, without spaces.
+pub fn Document.write(d: Document, mut to: std.bytes.Bytes) {
+    let from = to.len()
+    to.resize(from + d.room, 0)
+    let at = from
+    {
+        let out: [u8] = to.slice_mut(0, from + d.room)
+        write_node(d.nodes, d.text, d.root, mut out, mut at)
+    }
+    to.truncate(at)
+}
+
+@inline
+priv fn write_text(text: [u8], n: Node, mut out: [u8], mut at: u64) {
+    let len = n.head >> 4
+    if (n.head & 15) == TEXT {
+        std.json.put_str_bytes(mut out, mut at, text[n.at..n.at + len])
+        return
+    }
+    out[at] = '"'
+    at += 1
+    if len <= 48 {
+        // Whole words, past the end too: what follows is not written yet.
+        let i: u64 = 0
+        while i < len {
+            std.bytes.store_u64_le_slice(mut out, at + i, std.bytes.load_u64_le(text, n.at + i))
+            i += 8
+        }
+    } else {
+        let _ = std.slice.copy_bytes(mut out[at..at + len], text[n.at..n.at + len])
+    }
+    at += len
+    out[at] = '"'
+    at += 1
+}
+
+priv fn write_node(nodes: Vec<Node>, text: [u8], n: Node, mut out: [u8], mut at: u64) {
+    match n.head & 15 {
+        PLAIN | TEXT => write_text(text, n, mut out, mut at)
+        INT => at = std.text.write_i64(mut out, at, n.at.to_i64())
+        UINT => at = std.text.write_decimal(mut out, at, n.at)
+        FLOAT => std.json.put_f64(mut out, mut at, std.f64.from_bits(n.at))
+        LIST => {
+            out[at] = '['
+            at += 1
+            for i in n.at..n.at + (n.head >> 4) {
+                if i > n.at {
+                    out[at] = ','
+                    at += 1
+                }
+                write_node(nodes, text, nodes[i], mut out, mut at)
+            }
+            out[at] = ']'
+            at += 1
+        }
+        OBJECT => {
+            out[at] = '{'
+            at += 1
+            let i = n.at
+            let end = n.at + (n.head >> 4) * 2
+            while i < end {
+                if i > n.at {
+                    out[at] = ','
+                    at += 1
+                }
+                write_text(text, nodes[i], mut out, mut at)
+                out[at] = ':'
+                at += 1
+                write_node(nodes, text, nodes[i + 1], mut out, mut at)
+                i += 2
+            }
+            out[at] = '}'
+            at += 1
+        }
+        TRUE => push_word(mut out, mut at, b"true")
+        FALSE => push_word(mut out, mut at, b"false")
+        _ => push_word(mut out, mut at, b"null")
+    }
+}
+
+@inline
+priv fn push_word(mut out: [u8], mut at: u64, word: [u8]) {
+    for c in word {
+        out[at] = c
+        at += 1
+    }
+}

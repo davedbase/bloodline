@@ -20,6 +20,9 @@ pub struct ServeConfig {
     pub key_pem: str = ""
     /// Most bytes of files each worker keeps in memory.
     pub files_max: u64 = 67_108_864
+    /// Use io_uring where the kernel offers it: far fewer system calls. Without it, or where it is
+    /// blocked, workers wait on epoll or kqueue.
+    pub ring: bool = true
     /// Handed to every protocol at boot.
     pub values: Map<str, str>
 }
@@ -60,6 +63,14 @@ priv struct Peer {
     priv drain_until_s: u32 = 0
     priv drained: u64 = 0
     priv port: u32 = 0
+    /// With a ring: a receive is with the kernel, and whether it has been asked to stop.
+    priv armed: bool = false
+    priv stopping: bool = false
+    /// With a ring: where in its buffer the send with the kernel began.
+    priv sent_from: u64 = 0
+    /// With a ring: the socket of a closed peer the kernel still has work for. The slot is not used
+    /// again before that is done.
+    priv corpse: i32 = -1
     /// One more than the number `Crypt.open` gave it, or 0 for plaintext.
     priv tls: u64 = 0
     /// Received, not yet consumed.
@@ -68,9 +79,9 @@ priv struct Peer {
     priv outbox: std.bytes.Bytes
 }
 
-/// One worker: a readiness queue, its connections and its protocol instance. It talks to the
-/// machine only through `std.sys.Net`, `std.sys.Poll` and `std.sys.Clock`, so the same loop runs on
-/// epoll, on kqueue, and on the in-memory layers tests provide.
+/// One worker: a readiness queue or a ring, its connections and its protocol instance. It talks to
+/// the machine only through `std.sys.Net`, `std.sys.Poll`, `std.sys.Clock` and `std.sys.Uring`, so the
+/// same loop runs on io_uring, on epoll, on kqueue, and on the in-memory layers tests provide.
 priv struct Loop<P, C> {
     priv proto: P
     priv poll: std.sys.Poller
@@ -95,6 +106,19 @@ priv struct Loop<P, C> {
     priv plain: std.bytes.Bytes
     /// Ciphertext this turn has to send.
     priv sealed: std.bytes.Bytes
+    /// The ring, if there is one. See `ring_driver.blood`.
+    priv ringed: bool
+    priv rings: Vec<std.sys.Uring>
+    /// Buffers back from the kernel, small and large.
+    priv small: Vec<std.bytes.Bytes> = []
+    priv large: Vec<std.bytes.Bytes> = []
+    /// Receive buffers the kernel does without for now, and how many that may be.
+    priv aside: Vec<u16> = []
+    priv aside_max: u64 = ASIDE_MAX
+    /// Peers whose receive found no buffer.
+    priv dry: Vec<std.sys.Token> = []
+    /// Listeners that had more connections than one turn accepts.
+    priv crowded: Vec<u64> = []
 }
 
 @inline
@@ -138,7 +162,12 @@ priv fn close_raw(raw: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn set_watch<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64, want: Watch) needs { std.sys.Poll } {
+priv fn set_watch<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64, want: Watch) needs { std.sys.Net, std.sys.Poll } {
+    if l.ringed {
+        // Its receive follows from what it holds; `Muted` is for readiness only.
+        ring_watch(mut l, slot)
+        return
+    }
     let had = l.peers[slot].watch
     if had == want { return }
     let raw = l.peers[slot].fd
@@ -159,9 +188,13 @@ priv fn hang_up<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, 
     if raw < 0 { return }
     if l.peers[slot].opened { l.proto.closed(slot) }
     if l.peers[slot].tls != 0 { l.crypt.close(l.peers[slot].tls - 1) }
+    let gen = (l.peers[slot].gen + 1) & 0x7fff_ffff
+    if l.ringed {
+        ring_hang_up(mut l, slot, gen)
+        return
+    }
     if l.peers[slot].watch != .Muted { std.sys.Poll.deregister(mut l.poll, raw) ?? () }
     close_raw(raw)
-    let gen = (l.peers[slot].gen + 1) & 0x7fff_ffff
     l.peers[slot] = Peer { gen, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() }
     l.free.push(slot.to_u32())
 }
@@ -170,6 +203,8 @@ priv fn hang_up<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, 
 @inline
 priv fn owes<P: Protocol + ?Discard, C: Crypt + ?Discard>(l: Loop<P, C>, slot: u64) -> bool {
     l.peers[slot].parked || l.peers[slot].again || l.peers[slot].timers > 0
+        // Only a ring receives while it sends.
+        || (l.peers[slot].watch == .Write && l.peers[slot].inbox.len() > 0)
 }
 
 /// Everything is sent and nothing more will be.
@@ -206,7 +241,7 @@ priv fn drain<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, sl
 
 /// Decides what a peer waits for after a turn.
 @inline
-priv fn rest<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Poll } {
+priv fn rest<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll } {
     if l.peers[slot].watch == .Write { return }
     if l.peers[slot].again && !l.peers[slot].parked && !l.peers[slot].queued {
         l.peers[slot].queued = true
@@ -220,7 +255,7 @@ priv fn rest<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slo
 /// Sends the ciphertext so far, or puts it behind what already waits. False if the peer is gone.
 priv fn flush_sealed<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) -> bool needs { std.sys.Net } {
     let at: u64 = 0
-    while l.peers[slot].outbox.len() == 0 && at < l.sealed.len() {
+    while !l.ringed && l.peers[slot].outbox.len() == 0 && at < l.sealed.len() {
         match write_fd(l.peers[slot].fd, l.sealed, at) {
             .Some(n) => at += n
             .Blocked => break
@@ -283,6 +318,7 @@ priv fn settle<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, s
             return false
         }
     }
+    if l.ringed { return ring_settle(mut l, slot) }
     if l.peers[slot].outbox.len() > 0 {
         // Earlier bytes still wait for the kernel, and must go first.
         l.peers[slot].outbox.push_bytes(l.out.tx)
@@ -358,7 +394,8 @@ priv fn must_wait<P: Protocol + ?Discard, C: Crypt + ?Discard>(l: Loop<P, C>, sl
 
 /// The peer closed its side. Answers still owed are sent first.
 priv fn on_end<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll } {
-    if !owes(l, slot) {
+    // A ring may find the end while an answer is still being sent.
+    if !owes(l, slot) && l.peers[slot].watch != .Write {
         hang_up(mut l, slot)
         return
     }
@@ -398,6 +435,11 @@ priv fn on_sealed<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>
         }
     }
     l.peers[slot].seen_s = (l.now_ms / 1000).to_u32()
+    offer_sealed(mut l, slot)
+}
+
+/// Decrypts `rx` and offers what it holds.
+priv fn offer_sealed<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     l.plain.clear()
     let f = l.crypt.feed(l.peers[slot].tls - 1, mut l.rx, mut l.plain, mut l.sealed)
     if f.failed {
@@ -410,7 +452,7 @@ priv fn on_sealed<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>
     }
     if f.ready && !l.peers[slot].opened { open_peer(mut l, slot) }
     if f.ended { l.peers[slot].ended = true }
-    if must_wait(l, slot) || l.out.close {
+    if must_wait(l, slot) || l.out.close || l.peers[slot].watch == .Write {
         l.peers[slot].inbox.push_bytes(l.plain)
         if settle(mut l, slot) { rest(mut l, slot) }
         return
@@ -469,6 +511,12 @@ priv fn on_readable<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, 
         }
     }
     l.peers[slot].seen_s = (l.now_ms / 1000).to_u32()
+    offer_plain(mut l, slot)
+}
+
+/// Offers `rx` to a peer that holds nothing older.
+@inline
+priv fn offer_plain<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     let used = pump(mut l.proto, mut l.out, mut l.files, mut l.peers[slot].again, slot, l.rx)
     if used < l.rx.len() { l.peers[slot].inbox.push_bytes(l.rx.view_range(used, l.rx.len())) }
     if settle(mut l, slot) { rest(mut l, slot) }
@@ -528,7 +576,7 @@ priv fn accept_ready<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P,
                 .Other(code) if code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM => {
                     // Out of descriptors or memory. The connection stays queued and the listener
                     // ready, so listening on would spin: try again at the next sweep.
-                    std.sys.Poll.deregister_fd(mut l.poll, listener.borrow()) ?? ()
+                    if !l.ringed { std.sys.Poll.deregister_fd(mut l.poll, listener.borrow()) ?? () }
                     l.resting.push(port)
                     return
                 }
@@ -545,10 +593,10 @@ priv fn accept_ready<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P,
         }
         l.peers[slot].fd = raw
         l.peers[slot].seen_s = (l.now_ms / 1000).to_u32()
-        let ok = try {
+        let ok = if l.ringed { ring_receive(mut l, slot) } else { try {
             std.sys.Poll.register(mut l.poll, raw, token_of(slot, l.peers[slot].gen), std.sys.Interest.of(.Readable))?
             true
-        } catch { std.sys.IoError { .. } => false }
+        } catch { std.sys.IoError { .. } => false } }
         l.peers[slot].port = port.to_u32()
         if !ok {
             hang_up(mut l, slot)
@@ -566,6 +614,7 @@ priv fn accept_ready<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P,
             if settle(mut l, slot) { rest(mut l, slot) }
         }
     }
+    if l.ringed { l.crowded.push(port) }
 }
 
 priv fn sweep_idle<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>) needs { std.sys.Net, std.sys.Poll } {
@@ -585,6 +634,20 @@ priv fn tick_clock<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C
     let now = l.date.now()
     l.now_ms = now.ms
     l.out.date = now.date
+}
+
+/// Goes on with the peers that were cut short.
+priv fn more_turns<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, mut turns: Vec<std.sys.Token>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    if l.more.len() == 0 { return }
+    std.mem.swap(mut l.more, mut turns)
+    for t in turns {
+        let slot = t.raw & 0xffff_ffff
+        if token_of(slot, l.peers[slot].gen).raw != t.raw || l.peers[slot].fd < 0 { continue }
+        l.peers[slot].queued = false
+        if l.peers[slot].closing || l.peers[slot].watch == .Write || l.peers[slot].parked { continue }
+        feed_inbox(mut l, slot)
+    }
+    turns.clear()
 }
 
 priv fn run_loop<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>, listeners: Vec<std.os.Fd>, stop: std.sync.Atomic<bool>)
@@ -616,17 +679,7 @@ priv fn run_loop<P: Protocol + ?Discard, C: Crypt + ?Discard>(mut l: Loop<P, C>,
                 on_readable(mut l, slot)
             }
         }
-        if l.more.len() > 0 {
-            std.mem.swap(mut l.more, mut turns)
-            for t in turns {
-                let slot = t.raw & 0xffff_ffff
-                if token_of(slot, l.peers[slot].gen).raw != t.raw || l.peers[slot].fd < 0 { continue }
-                l.peers[slot].queued = false
-                if l.peers[slot].closing || l.peers[slot].watch == .Write || l.peers[slot].parked { continue }
-                feed_inbox(mut l, slot)
-            }
-            turns.clear()
-        }
+        more_turns(mut l, mut turns)
         l.wheel.advance(std.sys.Clock.now(), mut fired)
         for t in fired { on_timer(mut l, t) }
         fired.clear()
@@ -677,7 +730,11 @@ pub fn serve_worker<P: Protocol + ?Discard, C: Crypt + ?Discard>(worker: u64, se
             fail std.sys.io(.Invalid, reason)
         }
     }
+    let rings = Vec.new_linear<std.sys.Uring>()
+    if cfg.ring && listeners.len_linear() > 0 { open_ring(listeners[0], mut rings) }
     let l = Loop<P, C> {
+        ringed: rings.len_linear() > 0
+        rings: move rings
         proto: move proto
         poll: move poll
         peers: []
@@ -699,10 +756,13 @@ pub fn serve_worker<P: Protocol + ?Discard, C: Crypt + ?Discard>(worker: u64, se
         sealed: std.bytes.Bytes.with_capacity(SEALED_MAX * 2)
     }
     tick_clock(mut l)
-    let ended = try run_loop(mut l, listeners, stop)
+    let ended = if l.ringed { try run_ring(mut l, listeners, stop) } else { try run_loop(mut l, listeners, stop) }
     for slot in 0..l.peers.len() { hang_up(mut l, slot) }
     std.sys.Poll.close(mut l.poll) ?? ()
-    let Loop { proto: done, crypt: done_too, .. } = l
+    let Loop { proto: done, crypt: done_too, rings: spent, peers: last, .. } = l
+    Vec.drain_with(move spent) { move ring => std.sys.Uring.close(move ring) }
+    // The kernel is done with these only now.
+    for peer in last { if peer.corpse >= 0 { close_raw(peer.corpse) } }
     done.stop()
     done_too.stop()
     if ended is .Err(e) { fail e }

@@ -1,0 +1,70 @@
+namespace bloodline.json
+
+test "pieces make one document" {
+    let w = Writer.new()
+    w.begin_object()
+    w.key("list")
+    w.begin_array()
+    w.i64(-5)
+    w.i64(std.i64.MIN)
+    w.u64(std.u64.MAX)
+    w.u64(0)
+    w.bool(true)
+    w.null()
+    w.begin_array()
+    w.end_array()
+    w.value(1.5f64)
+    let two: Vec<str> = ["x", "y"]
+    w.value(two)
+    w.end_array()
+    w.key("a \"key\"")
+    w.str("tab\t")
+    w.key("")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    let want = "{\"list\":[-5,-9223372036854775808,18446744073709551615,0,true,null,[],1.5,[\"x\",\"y\"]],\"a \\\"key\\\"\":\"tab\\t\",\"\":{}}"
+    assert (w.finish().to_str() ?? "") == want
+}
+
+test "text of any length is written as the standard library writes it" {
+    let out = std.bytes.Bytes.new()
+    for n in 0..70 {
+        // Every length, with something to escape at every place, and with nothing.
+        for at in 0..=n {
+            let s = std.bytes.Bytes.new()
+            for i in 0..n { s.push_byte(if i == at { [0x22u8, 0x5c, 0x0a, 0x1f][i & 3] } else { 'a' + (i % 26).to_u8() }) }
+            let text = s.to_str() ?? ""
+            let w = Writer.over(std.mem.replace(mut out, std.bytes.Bytes.new()))
+            w.begin_array()
+            w.str(text)
+            w.str("é")
+            w.value(text)
+            w.end_array()
+            out = w.finish()
+            let one = std.json.encode(text)
+            assert out.view_of().eq("[$one,\"é\",$one]")
+        }
+    }
+}
+
+test "a name made ready writes what `key` writes" {
+    for name in ["", "a", "ab", "id", "\"", "\n", "exactly_tw", "exactly_tw1", "exactly_twe", "exactly_twel", "exactly_twelv", "a longer name than fits in two words", "é"] {
+        let n = Name.of(name)
+        let a = Writer.new()
+        let b = Writer.new()
+        for w in 0..1 {
+            a.begin_object()
+            b.begin_object()
+            for i in 0..3 {
+                a.key(name)
+                a.u64(w + i)
+                b.member(n)
+                b.u64(w + i)
+            }
+            a.end_object()
+            b.end_object()
+        }
+        assert a.finish().view_of().eq(b.finish())
+    }
+}
