@@ -129,7 +129,8 @@ impl<S: Site> App for Router<S> {
             }
         }
         if !known {
-            reply.fail(404)
+            // About the server and no path in particular.
+            if req.path.eq(b"*") { reply.status = 204 } else { reply.fail(404) }
             return
         }
         if hit == std.u64.MAX {

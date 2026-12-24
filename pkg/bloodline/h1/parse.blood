@@ -46,6 +46,40 @@ pub fn has_word(v: [u8], word: [u8]) -> bool {
     false
 }
 
+/// Whether `v` can name a host, with or without a port. A list, a path or a user name before the host
+/// is refused, as servers disagree about which part of such a value counts. An empty one is legal.
+priv fn is_host(v: [u8]) -> bool {
+    let at: u64 = 0
+    if v.len() > 0 && v[0] == '[' {
+        at = v.find_byte(0, v.len(), ']')
+        if at == v.len() { return false }
+        for i in 1..at { if !is_token(v[i]) && v[i] != ':' { return false } }
+        at += 1
+        if at < v.len() && v[at] != ':' { return false }
+    }
+    while at < v.len() && v[at] != ':' {
+        let c = v[at]
+        if !is_token(c) && c != '(' && c != ')' && c != ';' && c != '=' { return false }
+        at += 1
+    }
+    for i in at + 1..std.num.max(v.len(), at + 1) { if v[i] < '0' || v[i] > '9' { return false } }
+    true
+}
+
+/// The status that refuses the Transfer-Encoding `v`, or 0 for `chunked`. Without `chunked` as the last
+/// coding, and only there, nobody can tell where the body ends.
+priv fn refuse_coding(v: [u8]) -> u16 {
+    if bloodline.web.same_name(v, b"chunked") { return 0 }
+    let at: u64 = 0
+    loop {
+        let end = v.find_byte(at, v.len(), ',')
+        let coding = bloodline.web.trim(v[at..end])
+        if coding.len() == 0 || bloodline.web.same_name(coding, b"chunked") != (end == v.len()) { return 400 }
+        if end == v.len() { return 501 }
+        at = end + 1
+    }
+}
+
 /// Parses one request head at the front of `rx`. Strict where leniency lets two servers disagree
 /// about where a request ends: bare LF, space before a colon, folded lines, repeated or malformed
 /// Content-Length, and Content-Length beside Transfer-Encoding are all refused.
@@ -66,7 +100,9 @@ pub fn parse_head(rx: [u8]) -> Parsed {
     if !rx[ver..ver + 5].eq(b"HTTP/") { return .Bad(400) }
     if rx[ver + 5] != '1' || rx[ver + 6] != '.' { return .Bad(505) }
     let minor = rx[ver + 7]
-    if minor != '1' && minor != '0' { return .Bad(505) }
+    if minor < '0' || minor > '9' { return .Bad(400) }
+    // A later 1.x is to be taken for the newest one known.
+    if minor > '1' { minor = '1' }
     let target_at = method_end + 1
     let target_end = ver - 1
     let path_at = target_at
@@ -80,12 +116,12 @@ pub fn parse_head(rx: [u8]) -> Parsed {
         if target_end - scheme_end < 4 || rx[scheme_end + 1] != '/' || rx[scheme_end + 2] != '/' { return .Bad(400) }
         let query = rx.find_byte(scheme_end + 3, target_end, '?')
         path_at = rx.find_byte(scheme_end + 3, query, '/')
-        if path_at == scheme_end + 3 { return .Bad(400) }
+        if path_at == scheme_end + 3 || !is_host(rx[scheme_end + 3..path_at]) { return .Bad(400) }
     }
     let path_end = target_end
     for i in target_at..target_end {
         let c = rx[i]
-        if c <= ' ' || c >= 127 { return .Bad(400) }
+        if c <= ' ' || c >= 127 || c == '#' { return .Bad(400) }
         if c == '?' && path_end == target_end { path_end = i }
     }
     let h = Head { method_end, path_at, path_end, target_end, head_at: line_end + 1, end: 0, close: minor == '0', old: minor == '0' }
@@ -112,7 +148,7 @@ pub fn parse_head(rx: [u8]) -> Parsed {
         // Only these lengths can be a header the framing depends on.
         match name.len() {
             4 => if bloodline.web.same_name(name, b"host") {
-                if has_host { return .Bad(400) }
+                if has_host || !is_host(bloodline.web.trim(rx[colon + 1..end - 1])) { return .Bad(400) }
                 has_host = true
             }
             6 => if bloodline.web.same_name(name, b"expect") {
@@ -132,7 +168,8 @@ pub fn parse_head(rx: [u8]) -> Parsed {
             }
             17 => if bloodline.web.same_name(name, b"transfer-encoding") {
                 if h.chunked || minor == '0' { return .Bad(400) }
-                if !bloodline.web.same_name(bloodline.web.trim(rx[colon + 1..end - 1]), b"chunked") { return .Bad(501) }
+                let status = refuse_coding(bloodline.web.trim(rx[colon + 1..end - 1]))
+                if status != 0 { return .Bad(status) }
                 h.chunked = true
             }
             _ => {}
@@ -158,6 +195,54 @@ priv fn hex(c: u8) -> u64 {
 /// Most bytes of chunk sizes and extensions accepted around one body.
 priv const FRAMING_MAX: u64 = 16_777_216
 
+@inline
+priv fn skip_blank(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+    at
+}
+
+@inline
+priv fn skip_token(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && is_token(d[at]) { at += 1 }
+    at
+}
+
+/// Whether `d` is a run of well-formed chunk extensions, `;name` or `;name=value`. They mean nothing
+/// here, but a malformed one may hide a line end that another server sees.
+priv fn are_extensions(d: [u8]) -> bool {
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] != ';' { return false }
+        let name = skip_blank(d, at + 1)
+        at = skip_token(d, name)
+        if at == name { return false }
+        let eq = skip_blank(d, at)
+        if eq < d.len() && d[eq] == '=' {
+            let value = skip_blank(d, eq + 1)
+            if value < d.len() && d[value] == '"' {
+                at = value + 1
+                while at < d.len() && d[at] != '"' {
+                    if d[at] == '\\' { at += 1 }
+                    if at == d.len() || (d[at] < ' ' && d[at] != '\t') || d[at] == 127 { return false }
+                    at += 1
+                }
+                if at == d.len() { return false }
+                at += 1
+            } else {
+                at = skip_token(d, value)
+                if at == value { return false }
+            }
+        }
+        let next = skip_blank(d, at)
+        // Blanks may stand before another extension, not at the end of the line.
+        if next == d.len() && next != at { return false }
+        at = next
+    }
+    true
+}
+
 /// Appends to `body` the chunks at `rx[next..]` of a body that began at `from`. On `More`, `next` is
 /// the first chunk not yet decoded: call again with it, and the same `body`, once more has arrived.
 pub fn read_chunks(rx: [u8], from: u64, mut next: u64, mut body: std.bytes.Bytes) -> Chunks {
@@ -173,11 +258,12 @@ pub fn read_chunks(rx: [u8], from: u64, mut next: u64, mut body: std.bytes.Bytes
         while i < end - 1 {
             let d = hex(rx[i])
             if d == 16 { break }
+            if size > std.u64.MAX >> 4 { return .Bad(400) }
             size = size * 16 + d
-            if size > BODY_MAX { return .Bad(413) }
             i += 1
         }
-        if i == at || (i < end - 1 && rx[i] != ';') { return .Bad(400) }
+        if i == at || (i < end - 1 && !are_extensions(rx[i..end - 1])) { return .Bad(400) }
+        if size > BODY_MAX { return .Bad(413) }
         at = end + 1
         if size == 0 { break }
         if body.len() + size > BODY_MAX { return .Bad(413) }

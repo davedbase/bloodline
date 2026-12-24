@@ -49,6 +49,7 @@ test "routes match by path, then method" {
     assert visit(b"GET", b"/x/fixed", b"")? == "200 fixed"
     assert visit(b"HEAD", b"/x/fixed", b"")? == "200 fixed"
     assert visit(b"GET", b"/f/1/2/3", b"")? == "200 1|2/3"
+    assert visit(b"OPTIONS", b"*", b"")? == "204 "
     assert visit(b"PUT", b"/x/7", b"")? == "405 Method Not Allowed"
     // The same shape under another name, and a literal that has no route for the method.
     assert visit(b"DELETE", b"/x/7", b"")? == "200 fixed"

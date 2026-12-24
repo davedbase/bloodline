@@ -173,6 +173,11 @@ impl<A: bloodline.web.App, U: Upgrade> bloodline.Protocol for Http1<A, U> {
             // A refused or closing connection drops what follows.
             if (h.flags[slot] & DONE) != 0 { return rx.len() }
             let rest = rx[at..]
+            // Some clients end a body with an empty line too many.
+            if rest[0] == '\r' && rest.len() > 1 && rest[1] == '\n' {
+                at += 2
+                continue
+            }
             let head = match parse_head(rest) {
                 .More => return at
                 .Bad(status) => {

@@ -13,6 +13,7 @@
   "description": "Composable network services in Blood: protocols are state machines without I/O, driven by one epoll loop per core. Routing and middleware through bloodline.web, JSON through std.json, gzip as middleware, static files through the framework's own store, TLS 1.3 by Blood's own library. No C dependencies.",
   "repo": "",
   "enabled": true,
+  "spec": ["h1", "h2", "ws"],
   "tests": [
     "baseline",
     "limited-conn",

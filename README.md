@@ -41,6 +41,18 @@ Requests per second against [ntex](https://github.com/ntex-rs/ntex) and [cinatra
 
 ¹ The arena scores this one on size too. Bloodline's answers average 1,489 bytes, against 1,927 for ntex and 1,593 for cinatra, which puts it ahead by the arena's formula.
 
+**Protocol compliance**, by the test suites HttpArena uses and scores beside the benchmarks:
+
+| | Suite | Passed |
+|---|---|--:|
+| HTTP/1.1 | Http11Probe | 170 of 170 ² |
+| HTTP/2, with and without TLS | h2spec | 146 of 146 |
+| WebSocket | Autobahn, cases 1 to 7, 9 and 10 | 301 of 301 ³ |
+
+² Ten of these are warnings, where bloodline takes the more lenient of two permitted answers. The arena counts them as passed.
+
+³ Four are "non-strict" and three informational, which Autobahn does not count as failures.
+
 **Where bloodline is behind:** `json`, by a fifth to cinatra. In plain speed it is also 5% behind ntex on `json-comp`.
 
 **Where it is too close to call:** `echo-ws` against ntex and `async` against cinatra. Both leads are under 2%, which is less than single rounds vary.
@@ -385,7 +397,7 @@ Give the listener `tls: true` and it runs over TLS unchanged, offering the names
 | `python3 bench/smoke.py` | end-to-end checks against a running server |
 | `python3 bench/limits.py <binary>` | running out of descriptors, and downloads longer than the idle limit |
 | `python3 bench/greeter.py <binary>` | what a protocol may ask for as a connection opens; build `greeter.main` for it |
-| `bench/conform.sh <image>` | h2spec and Autobahn |
+| `bench/conform.sh <image>` | h2spec and Autobahn. Http11Probe runs from an HttpArena checkout, with `scripts/spec.sh` |
 | `bench/compare.sh "<images>" "<profiles>"` | the benchmarks above |
 
 The last two need Docker and a checkout of [HttpArena](https://github.com/http-arena/HttpArena) at `$ARENA` or `/tmp/arena-src`.

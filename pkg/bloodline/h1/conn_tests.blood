@@ -50,6 +50,21 @@ test "requests two servers could frame differently are refused" {
     assert status_of("GET / HTTP/1.1\r\nhost : x\r\n\r\n")? == "400"
     assert status_of("GET / HTTP/1.1\r\nhost: x\r\n folded: y\r\n\r\n")? == "400"
     assert status_of("GET / HTTP/1.1\r\na: b\r\n\r\n")? == "400"
+    for v in ["u@x", "x/a", "x, y", "x y", "x:80a", "x:80:81", "[::1", "[::1]a", "x\"", "é"] {
+        assert status_of("GET / HTTP/1.1\r\nhost: $v\r\n\r\n")? == "400"
+    }
+    for v in ["", "x", "x.example:8080", "x:", "[::1]", "[::1]:80", "a_b-c.d", "127.0.0.1:1"] {
+        assert status_of("GET / HTTP/1.1\r\nhost: $v\r\n\r\n")? == "200"
+    }
+    assert status_of("GET http://u@x/ HTTP/1.1\r\nhost: x\r\n\r\n")? == "400"
+    assert status_of("GET http://x:80/a HTTP/1.1\r\nhost: x\r\n\r\n")? == "200"
+    assert status_of("GET /a#b HTTP/1.1\r\nhost: x\r\n\r\n")? == "400"
+    for v in ["", ",", "gzip", "chunked, gzip", "chunked, chunked", ", chunked", "chunked,", "chunked;a=b", "xchunked"] {
+        assert status_of("POST / HTTP/1.1\r\nhost: x\r\ntransfer-encoding: $v\r\n\r\n0\r\n\r\n")? == "400"
+    }
+    assert status_of("POST / HTTP/1.1\r\nhost: x\r\ntransfer-encoding: gzip, chunked\r\n\r\n0\r\n\r\n")? == "501"
+    assert status_of("GET / HTTP/1.x\r\nhost: x\r\n\r\n")? == "400"
+    assert status_of("GET / HTTP/1.2\r\nhost: x\r\n\r\n")? == "200"
     assert status_of("GET / HTTP/2.0\r\nhost: x\r\n\r\n")? == "505"
 }
 
@@ -71,4 +86,26 @@ test "any bytes at all leave the parser standing" (seed: u64, mut random: std.Ta
     let cut = random.pick(wire.len() + 1)
     let _ = play(wire, cut)?
     assert true
+}
+
+priv fn chunk_line(line: str) -> str fails { bloodline.BootError } {
+    status_of("POST / HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n$line\r\nhello\r\n0\r\n\r\n")?
+}
+
+test "chunk lines are well formed or refused" {
+    for ok in ["5", "05", "5;a", "5;a=b", "5; a = b", "5;a;b=\"q;\\\"r\"", "5;a ;b"] { assert chunk_line(ok)? == "200" }
+    for bad in ["", ";a", "5;", "5;;a", "5;a=", "5;a=\"b", "5;a=\"b\\", "5;a\rb", "5;a\0", "5;[", "5 ", "5;a ", "5a;b c", "0x5", "-5", "10000000000000005", "ffffffffffffffffffffffff"] {
+        assert chunk_line(bad)? == "400"
+    }
+    assert chunk_line("ffffffffffffffff")? == "413" && chunk_line("2000001")? == "413"
+}
+
+test "empty lines before a request are passed over" {
+    let wire: str = "\r\n\r\nPOST /a HTTP/1.1\r\nhost: x\r\ncontent-length: 1\r\n\r\nb\r\nGET /c HTTP/1.1\r\nhost: x\r\n\r\n\r\n"
+    let (whole, _) = play(wire, 0)?
+    assert whole.contains("/a|bHTTP/1.1 200") && whole.ends_with("/c|")
+    for cut in 1..wire.len() {
+        let (got, closed) = play(wire, cut)?
+        assert got == whole && !closed
+    }
 }

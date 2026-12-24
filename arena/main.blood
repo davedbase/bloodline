@@ -47,6 +47,16 @@ priv fn echo(mut _s: Bench, req: bloodline.web.Request, mut reply: bloodline.web
     reply.body.push_bytes(req.body)
 }
 
+/// The arena's compliance suites are run against `/spec`.
+priv fn spec(mut _s: Bench, _req: bloodline.web.Request, mut reply: bloodline.web.Reply) { reply.body.push_str("spec ok") }
+
+priv fn spec_options(mut _s: Bench, _req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
+    reply.header("Allow", b"GET, HEAD, POST, OPTIONS") ?? ()
+}
+
+/// The request's header lines, as they came.
+priv fn spec_headers(mut _s: Bench, req: bloodline.web.Request, mut reply: bloodline.web.Reply) { reply.body.push_bytes(req.head) }
+
 priv fn asset(mut s: Bench, req: bloodline.web.Request, mut reply: bloodline.web.Reply) {
     reply.file(req, s.assets, req.path_param("path") ?? b"")
 }
@@ -155,6 +165,11 @@ impl bloodline.web.Site for Bench {
             bloodline.web.Route { method: "GET", pattern: "/json/{count}", run: items }
             bloodline.web.Route { method: "POST", pattern: "/json", run: turn_round }
             bloodline.web.Route { method: "GET", pattern: "/static/{path*}", run: asset }
+            bloodline.web.Route { method: "GET", pattern: "/spec", run: spec }
+            bloodline.web.Route { method: "POST", pattern: "/spec", run: echo }
+            bloodline.web.Route { method: "OPTIONS", pattern: "/spec", run: spec_options }
+            bloodline.web.Route { method: "GET", pattern: "/spec/headers", run: spec_headers }
+            bloodline.web.Route { method: "POST", pattern: "/spec/headers", run: spec_headers }
         ]
     }
 }

@@ -2,8 +2,8 @@
 # Conformance suites side by side against a server image: bench/conform.sh <image>. Needs an HttpArena checkout.
 set -u; ARENA=${ARENA:-/tmp/arena-src}; IMG=$1; N=bl-spec-$$; O=$(mktemp -d /tmp/bl-conf.XXXX); trap 'docker rm -f $N >/dev/null' EXIT
 docker run -d --name $N -v $ARENA/certs:/certs:ro -v $ARENA/data/dataset.json:/data/dataset.json:ro -v $ARENA/data/static:/data/static:ro -e WORKERS=3 $IMG >/dev/null; sleep 1
-# h2spec skips a flow-control test when the answer is shorter than 5 bytes.
-P="/baseline2?a=10000&b=2"
+# h2spec skips a flow-control test when the answer is shorter than 5 bytes, as most of the benchmark's are.
+P="/spec"
 docker run --rm --network container:$N summerwind/h2spec -h 127.0.0.1 -p 8082 -P "$P" > $O/h2c.log 2>&1 & 
 docker run --rm --network container:$N summerwind/h2spec -h 127.0.0.1 -p 8443 -t -k -P "$P" > $O/h2s.log 2>&1 &
 i=0; for c in '"1.*","2.*","3.*","4.*","5.*","6.*","7.*","10.*"' '"9.1.*","9.2.*","9.5.*","9.6.*"' '"9.3.*","9.4.*","9.7.*","9.8.*"'; do i=$((i+1))
