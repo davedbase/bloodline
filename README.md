@@ -421,3 +421,7 @@ The last two need Docker and a checkout of [HttpArena](https://github.com/http-a
 | [`arena`](arena) | the HttpArena entry |
 | [`examples`](examples) | three programs to start from |
 | [`bench`](bench) | checks and benchmarks |
+
+## License
+
+[MIT](LICENSE). [`pkg/tlscore`](pkg/tlscore) comes from Blood and keeps [its own MIT license](pkg/tlscore/LICENSE).
