@@ -13,6 +13,8 @@
 
 Bloodline serves HTTP/1.1, HTTP/2 and WebSocket, with or without TLS. Protocols are state machines that take bytes and give bytes. They never see a socket, a clock or a file, so they can be nested, tested without a network, and run by any driver.
 
+**Fastest in 10 of 13 [HttpArena](https://www.http-arena.com/) profiles against ntex and cinatra, within 3% in two more, and behind only on plain JSON, [measured on a laptop](#benchmarks).**
+
 - **One application, every protocol.** The same routes answer over HTTP/1.1 and HTTP/2.
 - **Nothing shared.** Each core has its own listener, event loop and state, so handlers take no locks.
 - **No C.** TLS 1.3 included, everything is written in Blood. TLS is a trait, so another provider can take its place.
